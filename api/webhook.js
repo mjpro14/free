@@ -56,7 +56,7 @@ module.exports = async (req, res) => {
     if (text === "/start") {
       await sendMessage(
         chatId,
-        "Welcome to GBP Eraser Bot!\n\nSend /generate to begin."
+        "Welcome to GB Eraser Bot Activator!\n\nSend /generate to begin."
       );
     } else if (text === "/help") {
       await sendMessage(
