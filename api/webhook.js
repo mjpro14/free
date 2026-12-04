@@ -1,4 +1,4 @@
-to
+
 const crypto = require("crypto");
 
 const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
@@ -56,7 +56,7 @@ module.exports = async (req, res) => {
     if (text === "/start") {
       await sendMessage(
         chatId,
-        "Welcome to GB Eraser Bot!\n\nSend /generate to begin."
+        "Welcome to GBP Eraser Bot!\n\nSend /generate to begin."
       );
     } else if (text === "/help") {
       await sendMessage(
