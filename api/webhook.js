@@ -2,10 +2,10 @@ const crypto = require("crypto");
 
 const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "8107143575"; //[span_0](start_span)[span_0](end_span)
+const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "8107143575"; //[span_2](start_span)[span_2](end_span)
 
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
-const GITHUB_OWNER = process.env.GITHUB_OWNER;
+const GITHUB_OWNER = process.env.GITHUB_OWNER || "mjpro14";
 const GITHUB_REPO = process.env.GITHUB_REPO;
 const GITHUB_LOG_PATH = process.env.GITHUB_LOG_PATH || "logs/activated_devices.txt";
 const GITHUB_BRANCH = process.env.GITHUB_BRANCH || "main";
@@ -13,12 +13,15 @@ const GITHUB_BRANCH = process.env.GITHUB_BRANCH || "main";
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const LICENSE_SECRET = "GBP-Eraser-2026-LicSalt##9f83ka";
 const GCASH_NUMBER = "09270613269";
-const GCASH_NAME = "MA*K JO*N M."; //[span_1](start_span)[span_1](end_span)
-const PAYMENT_AMOUNT = "40.00"; //[span_2](start_span)[span_2](end_span)
+const GCASH_NAME = "MA*K JO*N M."; //[span_3](start_span)[span_3](end_span)
+const PAYMENT_AMOUNT = "40.00"; //[span_4](start_span)[span_4](end_span)
 const GCASH_QR_IMAGE_URL = process.env.GCASH_QR_IMAGE_URL || "";
 
 const APP_DOWNLOAD_URL =
   "https://www.mediafire.com/file/f4x94zzu77glkwt/GB-Passcode-Eraser-v2.6.apk/file";
+
+// In-memory pending requests (chatId -> { deviceId, refNo, updatedAt })
+const pendingRequests = new Map();
 
 function hasGithubConfig() {
   return Boolean(GITHUB_TOKEN && GITHUB_OWNER && GITHUB_REPO);
@@ -96,7 +99,7 @@ async function writeGithubLogFile(newContent, sha, commitMessage) {
   }
 }
 
-async function appendDeviceToGithubTxt(deviceId, activationCode) {
+async function appendDeviceToGithubTxt(deviceId, activationCode, refNo = "N/A") {
   const file = await fetchGithubLogFile();
   if (file.missing) return;
 
@@ -113,7 +116,7 @@ async function appendDeviceToGithubTxt(deviceId, activationCode) {
 
   const timestamp = new Date().toISOString();
   const nextNumber = existingLines.length + 1;
-  const newEntry = `${nextNumber}. Device ID: ${deviceId} | Code: ${activationCode} | Date: ${timestamp}`;
+  const newEntry = `${nextNumber}. Device ID: ${deviceId} | Code: ${activationCode} | Ref: ${refNo} | Date: ${timestamp}`;
 
   existingLines.push(newEntry);
   const updatedText = existingLines.join("\n") + "\n";
@@ -177,11 +180,11 @@ function generateKey(deviceId) {
   return `GB-${deviceId}-${checkCode}`;
 }
 
-async function deliverActivationCode(chatId, deviceId) {
+async function deliverActivationCode(chatId, deviceId, refNo = "N/A") {
   const activationCode = generateKey(deviceId);
 
   try {
-    await appendDeviceToGithubTxt(deviceId, activationCode);
+    await appendDeviceToGithubTxt(deviceId, activationCode, refNo);
   } catch (err) {
     console.error("Failed to write GitHub .txt log:", err);
   }
@@ -208,8 +211,10 @@ module.exports = async (req, res) => {
 
     const chatId = message.chat.id;
     const text = message.text.trim();
+    const chatKey = String(chatId);
 
     if (text === "/start") {
+      pendingRequests.delete(chatKey);
       await sendMessage(
         chatId,
         `Good day. Welcome to the GB Eraser License Activation Service.\n\nDownload App:\n${APP_DOWNLOAD_URL}\n\nPlease send /generate to initiate activation code generation, or /help to view available commands.`
@@ -220,12 +225,17 @@ module.exports = async (req, res) => {
         "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices from GitHub .txt (Admin only)\n/help - Display this command list"
       );
     } else if (text === "/generate") {
+      pendingRequests.set(chatKey, {
+        step: "awaiting_device_id",
+        deviceId: null,
+        refNo: null,
+      });
       await sendMessage(
         chatId,
         "Kindly provide your Android Device ID (alphanumeric characters and hyphens only, 4 to 80 characters)."
       );
     } else if (text.startsWith("/approve")) {
-      if (String(chatId) !== String(ADMIN_CHAT_ID)) {
+      if (chatKey !== String(ADMIN_CHAT_ID)) {
         await sendMessage(
           chatId,
           "This command is restricted to administrators only."
@@ -241,15 +251,23 @@ module.exports = async (req, res) => {
             "Usage: /approve <ChatID> <DeviceID>\nExample: /approve 123456789 9A8B7C6D5E4F"
           );
         } else {
-          await deliverActivationCode(targetChatId, targetDeviceId);
+          const existingReq = pendingRequests.get(String(targetChatId));
+          const refNo =
+            existingReq && existingReq.deviceId === targetDeviceId && existingReq.refNo
+              ? existingReq.refNo
+              : parts[3] || "N/A";
+
+          await deliverActivationCode(targetChatId, targetDeviceId, refNo);
+          pendingRequests.delete(String(targetChatId));
+
           await sendMessage(
             chatId,
-            `Approved and sent activation code for Device ID: ${targetDeviceId} to Chat ID: ${targetChatId}.`
+            `Approved and sent activation code for Device ID: ${targetDeviceId} (Ref: ${refNo}) to Chat ID: ${targetChatId}.`
           );
         }
       }
     } else if (text === "/log") {
-      if (String(chatId) !== String(ADMIN_CHAT_ID)) {
+      if (chatKey !== String(ADMIN_CHAT_ID)) {
         await sendMessage(
           chatId,
           "This command is restricted to administrators only."
@@ -276,33 +294,63 @@ module.exports = async (req, res) => {
         }
       }
     } else {
-      const deviceId = text.toUpperCase().replace(/ /g, "");
+      const currentState = pendingRequests.get(chatKey);
 
-      if (!/^[A-Z0-9-]{4,80}$/.test(deviceId)) {
-        await sendMessage(
-          chatId,
-          "The Device ID provided is invalid. Please ensure it contains 4 to 80 alphanumeric characters or hyphens, then try again."
-        );
-      } else {
-        const paymentInstructions =
-          `Device ID received: ${deviceId}\n\n` +
-          `To proceed with activation, please pay ₱${PAYMENT_AMOUNT} via GCash (QR or Manual Send):\n` +
-          `GCash Number: ${GCASH_NUMBER}\n` +
-          `Account Name: ${GCASH_NAME}\n` +
-          `Amount: ₱${PAYMENT_AMOUNT}\n\n` +
-          `After sending payment, please send your Reference Number or payment proof to the administrator along with your Chat ID (${chatId}) and Device ID (${deviceId}).`; //[span_3](start_span)[span_3](end_span)
+      // Step 2: Naghihintay ng GCash Reference Number matapos maibigay ang Device ID
+      if (currentState?.step === "awaiting_ref_no") {
+        const refNo = text.replace(/\s+/g, "").toUpperCase();
 
-        if (GCASH_QR_IMAGE_URL) {
-          await sendPhoto(chatId, GCASH_QR_IMAGE_URL, paymentInstructions);
-        } else {
-          await sendMessage(chatId, paymentInstructions);
-        }
-
-        if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
+        if (!/^[A-Z0-9-]{6,30}$/.test(refNo)) {
           await sendMessage(
-            ADMIN_CHAT_ID,
-            `New Activation Request:\nUser Chat ID: ${chatId}\nDevice ID: ${deviceId}\n\nOnce payment is verified on GCash (${GCASH_NUMBER}), send:\n/approve ${chatId} ${deviceId}`
+            chatId,
+            "The GCash Reference Number provided appears invalid. Please enter a valid reference number (6 to 30 alphanumeric characters)."
           );
+        } else {
+          currentState.step = "awaiting_admin_approval";
+          currentState.refNo = refNo;
+          pendingRequests.set(chatKey, currentState);
+
+          await sendMessage(
+            chatId,
+            `Thank you. Your Reference Number (${refNo}) for Device ID ${currentState.deviceId} has been submitted for verification.\n\nPlease wait while the administrator confirms your ₱${PAYMENT_AMOUNT} GCash payment.` //[span_5](start_span)[span_5](end_span)
+          );
+
+          if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
+            await sendMessage(
+              ADMIN_CHAT_ID,
+              `GCash Payment Reference Submitted:\nUser Chat ID: ${chatId}\nDevice ID: ${currentState.deviceId}\nReference No.: ${refNo}\nAmount: ₱${PAYMENT_AMOUNT}\n\nOnce verified on GCash (${GCASH_NUMBER}), send:\n/approve ${chatId} ${currentState.deviceId}` //[span_6](start_span)[span_6](end_span)
+            );
+          }
+        }
+      } else {
+        // Step 1: Nag-send ng Device ID
+        const deviceId = text.toUpperCase().replace(/ /g, "");
+
+        if (!/^[A-Z0-9-]{4,80}$/.test(deviceId)) {
+          await sendMessage(
+            chatId,
+            "The Device ID provided is invalid. Please ensure it contains 4 to 80 alphanumeric characters or hyphens, then try again."
+          );
+        } else {
+          pendingRequests.set(chatKey, {
+            step: "awaiting_ref_no",
+            deviceId,
+            refNo: null,
+          });
+
+          const paymentInstructions =
+            `Device ID received: ${deviceId}\n\n` +
+            `To proceed with activation, please pay ₱${PAYMENT_AMOUNT} via GCash (QR or Manual Send):\n` +
+            `GCash Number: ${GCASH_NUMBER}\n` +
+            `Account Name: ${GCASH_NAME}\n` +
+            `Amount: ₱${PAYMENT_AMOUNT}\n\n` +
+            `After sending payment, please reply here with your GCash Reference Number.`; //[span_7](start_span)[span_7](end_span)
+
+          if (GCASH_QR_IMAGE_URL) {
+            await sendPhoto(chatId, GCASH_QR_IMAGE_URL, paymentInstructions);
+          } else {
+            await sendMessage(chatId, paymentInstructions);
+          }
         }
       }
     }
