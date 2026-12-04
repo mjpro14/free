@@ -1,4 +1,3 @@
-
 const crypto = require("crypto");
 
 const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
@@ -6,6 +5,7 @@ const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const LICENSE_SECRET = "GBP-Eraser-2026-LicSalt##9f83ka";
+const GCASH_NUMBER = "09270613269";
 
 async function sendMessage(chatId, text) {
   await fetch(`${TELEGRAM_API}/sendMessage`, {
@@ -56,26 +56,32 @@ module.exports = async (req, res) => {
     if (text === "/start") {
       await sendMessage(
         chatId,
-        "Welcome to GB Eraser Bot Activator!\n\nSend /generate to begin."
+        "Good day. Welcome to the GB Eraser License Activation Service.\n\nPlease send /generate to initiate activation code generation, or /help to view available commands."
       );
     } else if (text === "/help") {
       await sendMessage(
         chatId,
-        "Commands:\n/start - Start bot\n/generate - Generate license\n/help - Help"
+        "Available Commands:\n/start - Display the welcome message\n/generate - Initiate activation code generation\n/help - Display this command list"
       );
     } else if (text === "/generate") {
-      await sendMessage(chatId, "Please send your Android Device ID.");
+      await sendMessage(
+        chatId,
+        "Kindly provide your Android Device ID (alphanumeric characters and hyphens only, 4 to 80 characters)."
+      );
     } else {
       const deviceId = text.toUpperCase().replace(/ /g, "");
 
       if (!/^[A-Z0-9-]{4,80}$/.test(deviceId)) {
-        await sendMessage(chatId, "Invalid Device ID. Please try again.");
+        await sendMessage(
+          chatId,
+          "The Device ID provided is invalid. Please ensure it contains 4 to 80 alphanumeric characters or hyphens, then try again."
+        );
       } else {
-        const licenseKey = generateKey(deviceId);
+        const activationCode = generateKey(deviceId);
 
         await sendMessage(
           chatId,
-          `Device ID:\n${deviceId}\n\nLicense Key:\n${licenseKey}`
+          `Your activation code has been successfully generated.\n\nDevice ID:\n${deviceId}\n\nActivation Code:\n${activationCode}\n\nThank you for using our service. For any donations, you may send through GCash: ${GCASH_NUMBER}`
         );
       }
     }

@@ -6,6 +6,8 @@ const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const LICENSE_SECRET = "GBP-Eraser-2026-LicSalt##9f83ka";
 const GCASH_NUMBER = "09270613269";
+const APP_DOWNLOAD_URL =
+  "https://www.mediafire.com/file/f4x94zzu77glkwt/GB-Passcode-Eraser-v2.6.apk/file";
 
 async function sendMessage(chatId, text) {
   await fetch(`${TELEGRAM_API}/sendMessage`, {
@@ -56,12 +58,12 @@ module.exports = async (req, res) => {
     if (text === "/start") {
       await sendMessage(
         chatId,
-        "Good day. Welcome to the GB Eraser License Activation Service.\n\nPlease send /generate to initiate activation code generation, or /help to view available commands."
+        `Good day. Welcome to the GB Eraser License Activation Service.\n\nDownload App:\n${APP_DOWNLOAD_URL}\n\nPlease send /generate to initiate activation code generation, or /help to view available commands.`
       );
     } else if (text === "/help") {
       await sendMessage(
         chatId,
-        "Available Commands:\n/start - Display the welcome message\n/generate - Initiate activation code generation\n/help - Display this command list"
+        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/help - Display this command list"
       );
     } else if (text === "/generate") {
       await sendMessage(
@@ -81,7 +83,7 @@ module.exports = async (req, res) => {
 
         await sendMessage(
           chatId,
-          `Your activation code has been successfully generated.\n\nDevice ID:\n${deviceId}\n\nActivation Code:\n${activationCode}\n\nThank you for using our service. For any donations, you may send through GCash: ${GCASH_NUMBER}`
+          `Your activation code has been successfully generated.\n\nDevice ID:\n${deviceId}\n\nActivation Code:\n${activationCode}\n\nDownload App:\n${APP_DOWNLOAD_URL}\n\nThank you for using our service. For any donations, you may send through GCash: ${GCASH_NUMBER}`
         );
       }
     }
