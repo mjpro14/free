@@ -2,66 +2,131 @@ const crypto = require("crypto");
 
 const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "8107143575";[span_5](start_span)[span_5](end_span)
+const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "8107143575"; //[span_0](start_span)[span_0](end_span)
 
-const UPSTASH_REDIS_REST_URL = process.env.UPSTASH_REDIS_REST_URL;
-const UPSTASH_REDIS_REST_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-const LOGS_KEY = "gb_eraser:activation_logs";
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
+const GITHUB_OWNER = process.env.GITHUB_OWNER;
+const GITHUB_REPO = process.env.GITHUB_REPO;
+const GITHUB_LOG_PATH = process.env.GITHUB_LOG_PATH || "logs/activated_devices.txt";
+const GITHUB_BRANCH = process.env.GITHUB_BRANCH || "main";
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const LICENSE_SECRET = "GBP-Eraser-2026-LicSalt##9f83ka";
 const GCASH_NUMBER = "09270613269";
-const GCASH_NAME = "MA*K JO*N M.";[span_6](start_span)[span_6](end_span)
-const PAYMENT_AMOUNT = "40.00";[span_7](start_span)[span_7](end_span)
-
-// Opsyonal: ilagay dito ang public URL ng na-crop na QR image kung gusto mong i-send din ng bot ang photo
-const GCASH_QR_IMAGE_URL = process.env.GCASH_QR_IMAGE_URL || "https://github.com/mjpro14/free/blob/main/IMG_20261205_010859.png";
+const GCASH_NAME = "MA*K JO*N M."; //[span_1](start_span)[span_1](end_span)
+const PAYMENT_AMOUNT = "40.00"; //[span_2](start_span)[span_2](end_span)
+const GCASH_QR_IMAGE_URL = process.env.GCASH_QR_IMAGE_URL || "";
 
 const APP_DOWNLOAD_URL =
   "https://www.mediafire.com/file/f4x94zzu77glkwt/GB-Passcode-Eraser-v2.6.apk/file";
 
-const memoryLogs = [];
+function hasGithubConfig() {
+  return Boolean(GITHUB_TOKEN && GITHUB_OWNER && GITHUB_REPO);
+}
 
-async function redisCommand(command) {
-  if (!UPSTASH_REDIS_REST_URL || !UPSTASH_REDIS_REST_TOKEN) return null;
+async function fetchGithubLogFile() {
+  if (!hasGithubConfig()) {
+    return { content: "", sha: null, missing: true };
+  }
 
-  const response = await fetch(UPSTASH_REDIS_REST_URL, {
-    method: "POST",
+  const encodedPath = encodeURIComponent(GITHUB_LOG_PATH).replace(/%2F/g, "/");
+  const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${encodedPath}?ref=${encodeURIComponent(
+    GITHUB_BRANCH
+  )}`;
+
+  const res = await fetch(url, {
     headers: {
-      Authorization: `Bearer ${UPSTASH_REDIS_REST_TOKEN}`,
-      "Content-Type": "application/json",
+      Authorization: `Bearer ${GITHUB_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
     },
-    body: JSON.stringify(command),
   });
 
-  if (!response.ok) {
-    throw new Error(`Upstash Redis error: ${response.status}`);
+  if (res.status === 404) {
+    return { content: "", sha: null, missing: false };
   }
 
-  const data = await response.json();
-  return data.result;
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`GitHub GET error (${res.status}): ${errText}`);
+  }
+
+  const data = await res.json();
+  const decoded = data.content
+    ? Buffer.from(data.content, "base64").toString("utf8")
+    : "";
+
+  return {
+    content: decoded,
+    sha: data.sha || null,
+    missing: false,
+  };
 }
 
-async function getActivationLogs() {
-  if (UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN) {
-    const raw = await redisCommand(["GET", LOGS_KEY]);
-    if (!raw) return [];
-    return typeof raw === "string" ? JSON.parse(raw) : raw;
+async function writeGithubLogFile(newContent, sha, commitMessage) {
+  if (!hasGithubConfig()) return;
+
+  const encodedPath = encodeURIComponent(GITHUB_LOG_PATH).replace(/%2F/g, "/");
+  const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${encodedPath}`;
+
+  const body = {
+    message: commitMessage,
+    content: Buffer.from(newContent, "utf8").toString("base64"),
+    branch: GITHUB_BRANCH,
+  };
+
+  if (sha) {
+    body.sha = sha;
   }
-  return memoryLogs;
+
+  const res = await fetch(url, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${GITHUB_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "Content-Type": "application/json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`GitHub PUT error (${res.status}): ${errText}`);
+  }
 }
 
-async function saveActivationLogs(logs) {
-  if (UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN) {
-    await redisCommand(["SET", LOGS_KEY, JSON.stringify(logs)]);
-  } else {
-    memoryLogs.length = 0;
-    memoryLogs.push(...logs);
-  }
+async function appendDeviceToGithubTxt(deviceId, activationCode) {
+  const file = await fetchGithubLogFile();
+  if (file.missing) return;
+
+  const existingLines = file.content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const alreadyExists = existingLines.some((line) =>
+    line.includes(`Device ID: ${deviceId} |`)
+  );
+
+  if (alreadyExists) return;
+
+  const timestamp = new Date().toISOString();
+  const nextNumber = existingLines.length + 1;
+  const newEntry = `${nextNumber}. Device ID: ${deviceId} | Code: ${activationCode} | Date: ${timestamp}`;
+
+  existingLines.push(newEntry);
+  const updatedText = existingLines.join("\n") + "\n";
+
+  await writeGithubLogFile(
+    updatedText,
+    file.sha,
+    `Log activated device ${deviceId}`
+  );
 }
 
 async function sendMessage(chatId, text) {
-  await fetch(`${TELEGRAM_API}/sendMessage`, {
+  const res = await fetch(`${TELEGRAM_API}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -69,10 +134,15 @@ async function sendMessage(chatId, text) {
       text,
     }),
   });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Telegram sendMessage error (${res.status}): ${errText}`);
+  }
 }
 
 async function sendPhoto(chatId, photoUrl, caption = "") {
-  await fetch(`${TELEGRAM_API}/sendPhoto`, {
+  const res = await fetch(`${TELEGRAM_API}/sendPhoto`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -81,6 +151,11 @@ async function sendPhoto(chatId, photoUrl, caption = "") {
       caption,
     }),
   });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Telegram sendPhoto error (${res.status}): ${errText}`);
+  }
 }
 
 function generateKey(deviceId) {
@@ -104,19 +179,11 @@ function generateKey(deviceId) {
 
 async function deliverActivationCode(chatId, deviceId) {
   const activationCode = generateKey(deviceId);
-  const activationLogs = await getActivationLogs();
 
-  const alreadyLogged = activationLogs.some(
-    (item) => item.deviceId === deviceId
-  );
-
-  if (!alreadyLogged) {
-    activationLogs.push({
-      deviceId,
-      activationCode,
-      date: new Date().toISOString(),
-    });
-    await saveActivationLogs(activationLogs);
+  try {
+    await appendDeviceToGithubTxt(deviceId, activationCode);
+  } catch (err) {
+    console.error("Failed to write GitHub .txt log:", err);
   }
 
   await sendMessage(
@@ -135,7 +202,8 @@ module.exports = async (req, res) => {
   }
 
   try {
-    const message = req.body?.message;
+    const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+    const message = body?.message;
     if (!message?.text) return res.status(200).send("OK");
 
     const chatId = message.chat.id;
@@ -149,7 +217,7 @@ module.exports = async (req, res) => {
     } else if (text === "/help") {
       await sendMessage(
         chatId,
-        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View all activated devices (Admin only)\n/help - Display this command list"
+        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices from GitHub .txt (Admin only)\n/help - Display this command list"
       );
     } else if (text === "/generate") {
       await sendMessage(
@@ -186,25 +254,24 @@ module.exports = async (req, res) => {
           chatId,
           "This command is restricted to administrators only."
         );
+      } else if (!hasGithubConfig()) {
+        await sendMessage(
+          chatId,
+          "GitHub storage is not configured yet. Please set GITHUB_TOKEN, GITHUB_OWNER, and GITHUB_REPO."
+        );
       } else {
-        const activationLogs = await getActivationLogs();
+        const file = await fetchGithubLogFile();
+        const trimmed = file.content.trim();
 
-        if (activationLogs.length === 0) {
+        if (!trimmed) {
           await sendMessage(
             chatId,
-            "No activated devices have been recorded yet."
+            "No activated devices have been recorded yet in the GitHub .txt file."
           );
         } else {
-          const formattedList = activationLogs
-            .map(
-              (entry, index) =>
-                `${index + 1}. Device ID: ${entry.deviceId} | Code: ${entry.activationCode}`
-            )
-            .join("\n");
-
           await sendMessage(
             chatId,
-            `Activated Devices Log (${activationLogs.length}):\n\n${formattedList}`
+            `Activated Devices (${GITHUB_LOG_PATH}):\n\n${trimmed}`
           );
         }
       }
@@ -223,7 +290,7 @@ module.exports = async (req, res) => {
           `GCash Number: ${GCASH_NUMBER}\n` +
           `Account Name: ${GCASH_NAME}\n` +
           `Amount: ₱${PAYMENT_AMOUNT}\n\n` +
-          `After sending payment, please send your Reference Number or payment proof to the administrator along with your Chat ID (${chatId}) and Device ID (${deviceId}).`;[span_8](start_span)[span_8](end_span)
+          `After sending payment, please send your Reference Number or payment proof to the administrator along with your Chat ID (${chatId}) and Device ID (${deviceId}).`; //[span_3](start_span)[span_3](end_span)
 
         if (GCASH_QR_IMAGE_URL) {
           await sendPhoto(chatId, GCASH_QR_IMAGE_URL, paymentInstructions);
@@ -242,7 +309,7 @@ module.exports = async (req, res) => {
 
     return res.status(200).send("OK");
   } catch (error) {
-    console.error(error);
+    console.error("Webhook error:", error);
     return res.status(500).send("Internal Server Error");
   }
 };
