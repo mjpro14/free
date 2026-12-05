@@ -1,22 +1,22 @@
 const crypto = require("crypto");
 
-const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "8107143575";
+const ADMIN_CHAT_ID = (process.env.ADMIN_CHAT_ID || "8107143575").trim();
 
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
-const GITHUB_OWNER = process.env.GITHUB_OWNER || "mjpro14";
-const GITHUB_REPO = process.env.GITHUB_REPO;
-const GITHUB_LOG_PATH = process.env.GITHUB_LOG_PATH || "logs/activated_devices.txt";
-const GITHUB_USERS_PATH = process.env.GITHUB_USERS_PATH || "logs/users.txt"; // Bagong file para sa lahat ng users
-const GITHUB_BRANCH = process.env.GITHUB_BRANCH || "main";
+const GITHUB_TOKEN = (process.env.GITHUB_TOKEN || "").trim();
+const GITHUB_OWNER = (process.env.GITHUB_OWNER || "mjpro14").trim();
+const GITHUB_REPO = (process.env.GITHUB_REPO || "").trim();
+const GITHUB_LOG_PATH = (process.env.GITHUB_LOG_PATH || "logs/activated_devices.txt").trim();
+const GITHUB_USERS_PATH = (process.env.GITHUB_USERS_PATH || "logs/users.txt").trim();
+const GITHUB_BRANCH = (process.env.GITHUB_BRANCH || "main").trim();
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const LICENSE_SECRET = "GBP-Eraser-2026-LicSalt##9f83ka";
 const GCASH_NUMBER = "09270613269";
 const GCASH_NAME = "MA*K JO*N M.";
 const PAYMENT_AMOUNT = "40.00";
-const GCASH_QR_IMAGE_URL = process.env.GCASH_QR_IMAGE_URL || "";
+const GCASH_QR_IMAGE_URL = (process.env.GCASH_QR_IMAGE_URL || "").trim();
 
 const APP_DOWNLOAD_URL =
   "https://www.mediafire.com/file/f4x94zzu77glkwt/GB-Passcode-Eraser-v2.6.apk/file";
@@ -25,7 +25,11 @@ const APP_DOWNLOAD_URL =
 const pendingRequests = new Map();
 
 function hasGithubConfig() {
-  return Boolean(GITHUB_TOKEN && GITHUB_OWNER && GITHUB_REPO);
+  return Boolean(
+    GITHUB_TOKEN.length > 0 &&
+      GITHUB_OWNER.length > 0 &&
+      GITHUB_REPO.length > 0
+  );
 }
 
 // Generic GitHub file fetcher
@@ -116,7 +120,7 @@ async function registerUserChatId(chatId) {
       .map((line) => line.trim())
       .filter(Boolean);
 
-    if (existingIds.includes(idStr)) return; // Naka-save na
+    if (existingIds.includes(idStr)) return;
 
     existingIds.push(idStr);
     const updatedText = existingIds.join("\n") + "\n";
@@ -259,8 +263,27 @@ module.exports = async (req, res) => {
     } else if (text === "/help") {
       await sendMessage(
         chatId,
-        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/help - Display this command list"
+        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/debugenv - Check GitHub env status (Admin only)\n/help - Display this command list"
       );
+    } else if (text === "/debugenv") {
+      if (chatKey !== String(ADMIN_CHAT_ID)) {
+        await sendMessage(
+          chatId,
+          "This command is restricted to administrators only."
+        );
+      } else {
+        await sendMessage(
+          chatId,
+          `GitHub Config Status:\n` +
+            `hasGithubConfig: ${hasGithubConfig()}\n` +
+            `GITHUB_TOKEN set: ${GITHUB_TOKEN.length > 0} (len: ${GITHUB_TOKEN.length})\n` +
+            `GITHUB_OWNER: ${GITHUB_OWNER || "(empty)"}\n` +
+            `GITHUB_REPO: ${GITHUB_REPO || "(empty)"}\n` +
+            `GITHUB_BRANCH: ${GITHUB_BRANCH}\n` +
+            `GITHUB_LOG_PATH: ${GITHUB_LOG_PATH}\n` +
+            `GITHUB_USERS_PATH: ${GITHUB_USERS_PATH}`
+        );
+      }
     } else if (text === "/generate") {
       pendingRequests.set(chatKey, {
         step: "awaiting_device_id",
@@ -412,7 +435,6 @@ module.exports = async (req, res) => {
               } catch (err) {
                 failCount++;
               }
-              // Maliit na delay (50ms) para iwas Telegram spam rate limit
               await new Promise((r) => setTimeout(r, 50));
             }
 
@@ -432,7 +454,7 @@ module.exports = async (req, res) => {
         if (!/^[A-Z0-9-]{6,30}$/.test(refNo)) {
           await sendMessage(
             chatId,
-            "The GCash Reference Number provided appears invalid. Please enter a valid reference number (6 to 10 alphanumeric characters)."
+            "The GCash Reference Number provided appears invalid. Please enter a valid reference number (6 to 30 alphanumeric characters)."
           );
         } else {
           currentState.step = "awaiting_admin_approval";
