@@ -2,19 +2,20 @@ const crypto = require("crypto");
 
 const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "8107143575"; //[span_2](start_span)[span_2](end_span)
+const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "8107143575";
 
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const GITHUB_OWNER = process.env.GITHUB_OWNER || "mjpro14";
 const GITHUB_REPO = process.env.GITHUB_REPO;
 const GITHUB_LOG_PATH = process.env.GITHUB_LOG_PATH || "logs/activated_devices.txt";
+const GITHUB_USERS_PATH = process.env.GITHUB_USERS_PATH || "logs/users.txt"; // Bagong file para sa lahat ng users
 const GITHUB_BRANCH = process.env.GITHUB_BRANCH || "main";
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const LICENSE_SECRET = "GBP-Eraser-2026-LicSalt##9f83ka";
 const GCASH_NUMBER = "09270613269";
-const GCASH_NAME = "MA*K JO*N M."; //[span_3](start_span)[span_3](end_span)
-const PAYMENT_AMOUNT = "40.00"; //[span_4](start_span)[span_4](end_span)
+const GCASH_NAME = "MA*K JO*N M.";
+const PAYMENT_AMOUNT = "40.00";
 const GCASH_QR_IMAGE_URL = process.env.GCASH_QR_IMAGE_URL || "";
 
 const APP_DOWNLOAD_URL =
@@ -27,12 +28,13 @@ function hasGithubConfig() {
   return Boolean(GITHUB_TOKEN && GITHUB_OWNER && GITHUB_REPO);
 }
 
-async function fetchGithubLogFile() {
+// Generic GitHub file fetcher
+async function fetchGithubFile(filePath) {
   if (!hasGithubConfig()) {
     return { content: "", sha: null, missing: true };
   }
 
-  const encodedPath = encodeURIComponent(GITHUB_LOG_PATH).replace(/%2F/g, "/");
+  const encodedPath = encodeURIComponent(filePath).replace(/%2F/g, "/");
   const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${encodedPath}?ref=${encodeURIComponent(
     GITHUB_BRANCH
   )}`;
@@ -66,10 +68,11 @@ async function fetchGithubLogFile() {
   };
 }
 
-async function writeGithubLogFile(newContent, sha, commitMessage) {
+// Generic GitHub file writer
+async function writeGithubFile(filePath, newContent, sha, commitMessage) {
   if (!hasGithubConfig()) return;
 
-  const encodedPath = encodeURIComponent(GITHUB_LOG_PATH).replace(/%2F/g, "/");
+  const encodedPath = encodeURIComponent(filePath).replace(/%2F/g, "/");
   const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${encodedPath}`;
 
   const body = {
@@ -99,8 +102,38 @@ async function writeGithubLogFile(newContent, sha, commitMessage) {
   }
 }
 
+// I-save ang bagong user Chat ID sa GitHub para sa Send All (/broadcast)
+async function registerUserChatId(chatId) {
+  const idStr = String(chatId);
+  if (idStr === String(ADMIN_CHAT_ID) || !hasGithubConfig()) return;
+
+  try {
+    const file = await fetchGithubFile(GITHUB_USERS_PATH);
+    if (file.missing) return;
+
+    const existingIds = file.content
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    if (existingIds.includes(idStr)) return; // Naka-save na
+
+    existingIds.push(idStr);
+    const updatedText = existingIds.join("\n") + "\n";
+
+    await writeGithubFile(
+      GITHUB_USERS_PATH,
+      updatedText,
+      file.sha,
+      `Register user ${idStr}`
+    );
+  } catch (err) {
+    console.error("Failed to register user Chat ID:", err);
+  }
+}
+
 async function appendDeviceToGithubTxt(deviceId, activationCode, refNo = "N/A") {
-  const file = await fetchGithubLogFile();
+  const file = await fetchGithubFile(GITHUB_LOG_PATH);
   if (file.missing) return;
 
   const existingLines = file.content
@@ -121,7 +154,8 @@ async function appendDeviceToGithubTxt(deviceId, activationCode, refNo = "N/A") 
   existingLines.push(newEntry);
   const updatedText = existingLines.join("\n") + "\n";
 
-  await writeGithubLogFile(
+  await writeGithubFile(
+    GITHUB_LOG_PATH,
     updatedText,
     file.sha,
     `Log activated device ${deviceId}`
@@ -213,6 +247,9 @@ module.exports = async (req, res) => {
     const text = message.text.trim();
     const chatKey = String(chatId);
 
+    // I-record ang user sa GitHub tuwing magme-message sila
+    await registerUserChatId(chatKey);
+
     if (text === "/start") {
       pendingRequests.delete(chatKey);
       await sendMessage(
@@ -222,7 +259,7 @@ module.exports = async (req, res) => {
     } else if (text === "/help") {
       await sendMessage(
         chatId,
-        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices from GitHub .txt (Admin only)\n/help - Display this command list"
+        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/help - Display this command list"
       );
     } else if (text === "/generate") {
       pendingRequests.set(chatKey, {
@@ -278,7 +315,7 @@ module.exports = async (req, res) => {
           "GitHub storage is not configured yet. Please set GITHUB_TOKEN, GITHUB_OWNER, and GITHUB_REPO."
         );
       } else {
-        const file = await fetchGithubLogFile();
+        const file = await fetchGithubFile(GITHUB_LOG_PATH);
         const trimmed = file.content.trim();
 
         if (!trimmed) {
@@ -293,17 +330,109 @@ module.exports = async (req, res) => {
           );
         }
       }
+    } else if (text.startsWith("/msg")) {
+      if (chatKey !== String(ADMIN_CHAT_ID)) {
+        await sendMessage(
+          chatId,
+          "This command is restricted to administrators only."
+        );
+      } else {
+        const match = text.match(/^\/msg\s+(\S+)\s+([\s\S]+)$/);
+
+        if (!match) {
+          await sendMessage(
+            chatId,
+            "Usage: /msg <ChatID> <Message>\nExample: /msg 123456789 Invalid reference number po."
+          );
+        } else {
+          const targetChatId = match[1];
+          const customMessage = match[2];
+
+          try {
+            await sendMessage(
+              targetChatId,
+              `Message from Admin:\n\n${customMessage}`
+            );
+            await sendMessage(
+              chatId,
+              `Message sent to Chat ID: ${targetChatId}.`
+            );
+          } catch (err) {
+            await sendMessage(
+              chatId,
+              `Failed to send to ${targetChatId}: ${err.message}`
+            );
+          }
+        }
+      }
+    } else if (text.startsWith("/broadcast")) {
+      if (chatKey !== String(ADMIN_CHAT_ID)) {
+        await sendMessage(
+          chatId,
+          "This command is restricted to administrators only."
+        );
+      } else {
+        const broadcastMsg = text.replace(/^\/broadcast\s*/, "").trim();
+
+        if (!broadcastMsg) {
+          await sendMessage(
+            chatId,
+            "Usage: /broadcast <Message>\nExample: /broadcast May bagong update na po ang app!"
+          );
+        } else if (!hasGithubConfig()) {
+          await sendMessage(
+            chatId,
+            "GitHub storage is not configured. Cannot load user list."
+          );
+        } else {
+          const file = await fetchGithubFile(GITHUB_USERS_PATH);
+          const userIds = file.content
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+
+          if (userIds.length === 0) {
+            await sendMessage(chatId, "No registered users found yet.");
+          } else {
+            await sendMessage(
+              chatId,
+              `Sending broadcast to ${userIds.length} user(s)...`
+            );
+
+            let successCount = 0;
+            let failCount = 0;
+
+            for (const targetId of userIds) {
+              try {
+                await sendMessage(
+                  targetId,
+                  `Announcement:\n\n${broadcastMsg}`
+                );
+                successCount++;
+              } catch (err) {
+                failCount++;
+              }
+              // Maliit na delay (50ms) para iwas Telegram spam rate limit
+              await new Promise((r) => setTimeout(r, 50));
+            }
+
+            await sendMessage(
+              chatId,
+              `Broadcast finished!\n✅ Sent: ${successCount}\n❌ Failed/Blocked: ${failCount}`
+            );
+          }
+        }
+      }
     } else {
       const currentState = pendingRequests.get(chatKey);
 
-      // Step 2: Naghihintay ng GCash Reference Number matapos maibigay ang Device ID
       if (currentState?.step === "awaiting_ref_no") {
         const refNo = text.replace(/\s+/g, "").toUpperCase();
 
         if (!/^[A-Z0-9-]{6,30}$/.test(refNo)) {
           await sendMessage(
             chatId,
-            "The GCash Reference Number provided appears invalid. Please enter a valid reference number (6 to 30 alphanumeric characters)."
+            "The GCash Reference Number provided appears invalid. Please enter a valid reference number (6 to 10 alphanumeric characters)."
           );
         } else {
           currentState.step = "awaiting_admin_approval";
@@ -312,18 +441,17 @@ module.exports = async (req, res) => {
 
           await sendMessage(
             chatId,
-            `Thank you. Your Reference Number (${refNo}) for Device ID ${currentState.deviceId} has been submitted for verification.\n\nPlease wait while the administrator confirms your ₱${PAYMENT_AMOUNT} GCash payment.` //[span_5](start_span)[span_5](end_span)
+            `Thank you. Your Reference Number (${refNo}) for Device ID ${currentState.deviceId} has been submitted for verification.\n\nPlease wait while the administrator confirms your ₱${PAYMENT_AMOUNT} GCash payment.`
           );
 
           if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
             await sendMessage(
               ADMIN_CHAT_ID,
-              `GCash Payment Reference Submitted:\nUser Chat ID: ${chatId}\nDevice ID: ${currentState.deviceId}\nReference No.: ${refNo}\nAmount: ₱${PAYMENT_AMOUNT}\n\nOnce verified on GCash (${GCASH_NUMBER}), send:\n/approve ${chatId} ${currentState.deviceId}` //[span_6](start_span)[span_6](end_span)
+              `GCash Payment Reference Submitted:\nUser Chat ID: ${chatId}\nDevice ID: ${currentState.deviceId}\nReference No.: ${refNo}\nAmount: ₱${PAYMENT_AMOUNT}\n\nOnce verified on GCash (${GCASH_NUMBER}), send:\n/approve ${chatId} ${currentState.deviceId}`
             );
           }
         }
       } else {
-        // Step 1: Nag-send ng Device ID
         const deviceId = text.toUpperCase().replace(/ /g, "");
 
         if (!/^[A-Z0-9-]{4,80}$/.test(deviceId)) {
@@ -344,7 +472,7 @@ module.exports = async (req, res) => {
             `GCash Number: ${GCASH_NUMBER}\n` +
             `Account Name: ${GCASH_NAME}\n` +
             `Amount: ₱${PAYMENT_AMOUNT}\n\n` +
-            `After sending payment, please reply here with your GCash Reference Number.`; //[span_7](start_span)[span_7](end_span)
+            `After sending payment, please reply here with your GCash Reference Number.`;
 
           if (GCASH_QR_IMAGE_URL) {
             await sendPhoto(chatId, GCASH_QR_IMAGE_URL, paymentInstructions);
