@@ -21,7 +21,7 @@ const GCASH_QR_IMAGE_URL = (process.env.GCASH_QR_IMAGE_URL || "").trim();
 const APP_DOWNLOAD_URL =
   "https://www.mediafire.com/file/f4x94zzu77glkwt/GB-Passcode-Eraser-v2.6.apk/file";
 
-// In-memory pending requests (chatId -> { deviceId, refNo, updatedAt })
+// In-memory pending requests (chatId -> { step, deviceId, refNo, photoFileId })
 const pendingRequests = new Map();
 
 function hasGithubConfig() {
@@ -166,37 +166,74 @@ async function appendDeviceToGithubTxt(deviceId, activationCode, refNo = "N/A") 
   );
 }
 
-async function sendMessage(chatId, text) {
-  const res = await fetch(`${TELEGRAM_API}/sendMessage`, {
+async function telegramRequest(method, payload) {
+  const res = await fetch(`${TELEGRAM_API}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-    }),
+    body: JSON.stringify(payload),
   });
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Telegram sendMessage error (${res.status}): ${errText}`);
+    throw new Error(`Telegram ${method} error (${res.status}): ${errText}`);
+  }
+
+  return res.json();
+}
+
+async function sendMessage(chatId, text, replyMarkup = null) {
+  const payload = { chat_id: chatId, text };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  return telegramRequest("sendMessage", payload);
+}
+
+async function sendPhoto(chatId, photo, caption = "", replyMarkup = null) {
+  const payload = { chat_id: chatId, photo, caption };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  return telegramRequest("sendPhoto", payload);
+}
+
+async function answerCallbackQuery(callbackQueryId, text = "", showAlert = false) {
+  return telegramRequest("answerCallbackQuery", {
+    callback_query_id: callbackQueryId,
+    text,
+    show_alert: showAlert,
+  });
+}
+
+async function clearMessageButtons(chatId, messageId, statusSuffix = "") {
+  try {
+    await telegramRequest("editMessageReplyMarkup", {
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: { inline_keyboard: [] },
+    });
+
+    if (statusSuffix) {
+      await sendMessage(chatId, statusSuffix);
+    }
+  } catch (err) {
+    console.error("Failed to update admin message buttons:", err);
   }
 }
 
-async function sendPhoto(chatId, photoUrl, caption = "") {
-  const res = await fetch(`${TELEGRAM_API}/sendPhoto`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      photo: photoUrl,
-      caption,
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Telegram sendPhoto error (${res.status}): ${errText}`);
-  }
+function buildApprovalKeyboard(targetChatId, targetDeviceId) {
+  // Telegram callback_data max length is 64 bytes
+  const safeDeviceId = String(targetDeviceId).slice(0, 35);
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: "✅ Approve",
+          callback_data: `approve:${targetChatId}:${safeDeviceId}`,
+        },
+        {
+          text: "❌ Reject",
+          callback_data: `reject:${targetChatId}:${safeDeviceId}`,
+        },
+      ],
+    ],
+  };
 }
 
 function generateKey(deviceId) {
@@ -233,6 +270,39 @@ async function deliverActivationCode(chatId, deviceId, refNo = "N/A") {
   );
 }
 
+async function handleApproval(adminChatId, targetChatId, targetDeviceId, explicitRefNo = null) {
+  const cleanDeviceId = String(targetDeviceId || "").toUpperCase();
+  const existingReq = pendingRequests.get(String(targetChatId));
+  const refNo =
+    explicitRefNo ||
+    (existingReq && existingReq.deviceId === cleanDeviceId && existingReq.refNo
+      ? existingReq.refNo
+      : "N/A");
+
+  await deliverActivationCode(targetChatId, cleanDeviceId, refNo);
+  pendingRequests.delete(String(targetChatId));
+
+  await sendMessage(
+    adminChatId,
+    `✅ Approved and sent activation code for Device ID: ${cleanDeviceId} (Ref: ${refNo}) to Chat ID: ${targetChatId}.`
+  );
+}
+
+async function handleRejection(adminChatId, targetChatId, targetDeviceId) {
+  const cleanDeviceId = String(targetDeviceId || "").toUpperCase();
+  pendingRequests.delete(String(targetChatId));
+
+  await sendMessage(
+    targetChatId,
+    `Sorry, your GCash payment proof/reference for Device ID ${cleanDeviceId} could not be verified or was rejected.\n\nPlease double-check your ₱${PAYMENT_AMOUNT} payment to ${GCASH_NUMBER} (${GCASH_NAME}), then send /generate or enter your Device ID again to submit a valid reference number or screenshot.`
+  );
+
+  await sendMessage(
+    adminChatId,
+    `❌ Rejected payment request for Device ID: ${cleanDeviceId} (User Chat ID: ${targetChatId}).`
+  );
+}
+
 module.exports = async (req, res) => {
   if (req.method !== "POST") {
     return res.status(405).send("Method Not Allowed");
@@ -244,15 +314,100 @@ module.exports = async (req, res) => {
 
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+
+    // 1. Handle Inline Button Clicks (Approve / Reject)
+    if (body?.callback_query) {
+      const cq = body.callback_query;
+      const cqId = cq.id;
+      const fromChatId = String(cq.message?.chat?.id || cq.from?.id || "");
+      const messageId = cq.message?.message_id;
+      const data = String(cq.data || "");
+
+      if (fromChatId !== String(ADMIN_CHAT_ID)) {
+        await answerCallbackQuery(cqId, "Admin only.", true);
+        return res.status(200).send("OK");
+      }
+
+      const [action, targetChatId, targetDeviceId] = data.split(":");
+
+      if (!targetChatId || !targetDeviceId) {
+        await answerCallbackQuery(cqId, "Invalid button data.", true);
+        return res.status(200).send("OK");
+      }
+
+      if (action === "approve") {
+        await answerCallbackQuery(cqId, "Approving...");
+        await handleApproval(fromChatId, targetChatId, targetDeviceId);
+        if (messageId) {
+          await clearMessageButtons(
+            fromChatId,
+            messageId,
+            `Status: APPROVED (${targetDeviceId})`
+          );
+        }
+      } else if (action === "reject") {
+        await answerCallbackQuery(cqId, "Rejecting...");
+        await handleRejection(fromChatId, targetChatId, targetDeviceId);
+        if (messageId) {
+          await clearMessageButtons(
+            fromChatId,
+            messageId,
+            `Status: REJECTED (${targetDeviceId})`
+          );
+        }
+      } else {
+        await answerCallbackQuery(cqId, "Unknown action.");
+      }
+
+      return res.status(200).send("OK");
+    }
+
+    // 2. Handle Regular Messages (Text or Photo)
     const message = body?.message;
-    if (!message?.text) return res.status(200).send("OK");
+    if (!message) return res.status(200).send("OK");
 
     const chatId = message.chat.id;
-    const text = message.text.trim();
     const chatKey = String(chatId);
+    const text = typeof message.text === "string" ? message.text.trim() : "";
+    const caption = typeof message.caption === "string" ? message.caption.trim() : "";
+    const photos = Array.isArray(message.photo) ? message.photo : [];
+    const highestResPhoto = photos.length > 0 ? photos[photos.length - 1] : null;
 
     // I-record ang user sa GitHub tuwing magme-message sila
     await registerUserChatId(chatKey);
+
+    const currentState = pendingRequests.get(chatKey);
+
+    // Kapag nag-upload ng photo ang user habang naghihintay ng payment reference/screenshot
+    if (currentState?.step === "awaiting_ref_no" && highestResPhoto) {
+      const refLabel = caption
+        ? caption.replace(/\s+/g, "").toUpperCase()
+        : "SCREENSHOT";
+
+      currentState.step = "awaiting_admin_approval";
+      currentState.refNo = refLabel;
+      currentState.photoFileId = highestResPhoto.file_id;
+      pendingRequests.set(chatKey, currentState);
+
+      await sendMessage(
+        chatId,
+        `Thank you. Your GCash payment screenshot for Device ID ${currentState.deviceId} has been submitted for verification.\n\nPlease wait while the administrator confirms your ₱${PAYMENT_AMOUNT} GCash payment.`
+      );
+
+      if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
+        const keyboard = buildApprovalKeyboard(chatId, currentState.deviceId);
+        await sendPhoto(
+          ADMIN_CHAT_ID,
+          highestResPhoto.file_id,
+          `GCash Payment Screenshot Submitted:\nUser Chat ID: ${chatId}\nDevice ID: ${currentState.deviceId}\nNote/Ref: ${refLabel}\nAmount: ₱${PAYMENT_AMOUNT}\nGCash: ${GCASH_NUMBER}`,
+          keyboard
+        );
+      }
+
+      return res.status(200).send("OK");
+    }
+
+    if (!text) return res.status(200).send("OK");
 
     if (text === "/start") {
       pendingRequests.delete(chatKey);
@@ -289,6 +444,7 @@ module.exports = async (req, res) => {
         step: "awaiting_device_id",
         deviceId: null,
         refNo: null,
+        photoFileId: null,
       });
       await sendMessage(
         chatId,
@@ -311,19 +467,7 @@ module.exports = async (req, res) => {
             "Usage: /approve <ChatID> <DeviceID>\nExample: /approve 123456789 9A8B7C6D5E4F"
           );
         } else {
-          const existingReq = pendingRequests.get(String(targetChatId));
-          const refNo =
-            existingReq && existingReq.deviceId === targetDeviceId && existingReq.refNo
-              ? existingReq.refNo
-              : parts[3] || "N/A";
-
-          await deliverActivationCode(targetChatId, targetDeviceId, refNo);
-          pendingRequests.delete(String(targetChatId));
-
-          await sendMessage(
-            chatId,
-            `Approved and sent activation code for Device ID: ${targetDeviceId} (Ref: ${refNo}) to Chat ID: ${targetChatId}.`
-          );
+          await handleApproval(chatId, targetChatId, targetDeviceId, parts[3] || null);
         }
       }
     } else if (text === "/log") {
@@ -446,15 +590,13 @@ module.exports = async (req, res) => {
         }
       }
     } else {
-      const currentState = pendingRequests.get(chatKey);
-
       if (currentState?.step === "awaiting_ref_no") {
         const refNo = text.replace(/\s+/g, "").toUpperCase();
 
         if (!/^[A-Z0-9-]{6,30}$/.test(refNo)) {
           await sendMessage(
             chatId,
-            "The GCash Reference Number provided appears invalid. Please enter a valid reference number (6 to 30 alphanumeric characters)."
+            "The GCash Reference Number provided appears invalid. Please enter a valid reference number (6 to 30 alphanumeric characters) or upload a screenshot of your GCash receipt."
           );
         } else {
           currentState.step = "awaiting_admin_approval";
@@ -467,9 +609,11 @@ module.exports = async (req, res) => {
           );
 
           if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
+            const keyboard = buildApprovalKeyboard(chatId, currentState.deviceId);
             await sendMessage(
               ADMIN_CHAT_ID,
-              `GCash Payment Reference Submitted:\nUser Chat ID: ${chatId}\nDevice ID: ${currentState.deviceId}\nReference No.: ${refNo}\nAmount: ₱${PAYMENT_AMOUNT}\n\nOnce verified on GCash (${GCASH_NUMBER}), send:\n/approve ${chatId} ${currentState.deviceId}`
+              `GCash Payment Reference Submitted:\nUser Chat ID: ${chatId}\nDevice ID: ${currentState.deviceId}\nReference No.: ${refNo}\nAmount: ₱${PAYMENT_AMOUNT}\nGCash: ${GCASH_NUMBER}`,
+              keyboard
             );
           }
         }
@@ -486,6 +630,7 @@ module.exports = async (req, res) => {
             step: "awaiting_ref_no",
             deviceId,
             refNo: null,
+            photoFileId: null,
           });
 
           const paymentInstructions =
@@ -494,7 +639,7 @@ module.exports = async (req, res) => {
             `GCash Number: ${GCASH_NUMBER}\n` +
             `Account Name: ${GCASH_NAME}\n` +
             `Amount: ₱${PAYMENT_AMOUNT}\n\n` +
-            `After sending payment, please reply here with your GCash Reference Number.`;
+            `After sending payment, please reply here with your GCash Reference Number or upload a screenshot of your GCash receipt.`;
 
           if (GCASH_QR_IMAGE_URL) {
             await sendPhoto(chatId, GCASH_QR_IMAGE_URL, paymentInstructions);
