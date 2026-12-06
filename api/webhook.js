@@ -86,6 +86,24 @@ function closeChatToken(userChatId, reason = "closed") {
   }
 }
 
+function openUserChatSession(userChatId, userLabel, deviceId = "GENERAL") {
+  const userKey = String(userChatId);
+  closeChatToken(userKey, "replaced_by_new_session");
+
+  const chatToken = createChatToken();
+  const session = {
+    token: chatToken,
+    userChatId: userKey,
+    userLabel: userLabel || `ID: ${userKey}`,
+    deviceId: String(deviceId || "GENERAL").toUpperCase(),
+    active: true,
+    openedAt: new Date().toISOString(),
+  };
+
+  activeChatSessions.set(userKey, session);
+  return session;
+}
+
 function hasGithubConfig() {
   return Boolean(
     GITHUB_TOKEN.length > 0 &&
@@ -303,7 +321,7 @@ function buildApprovalKeyboard(targetChatId, targetDeviceId) {
   };
 }
 
-function buildRejectedChatKeyboard(token) {
+function buildOpenChatKeyboard(token) {
   return {
     inline_keyboard: [
       [
@@ -393,28 +411,20 @@ async function handleRejection(adminChatId, targetChatId, targetDeviceId) {
   pendingRequests.delete(userKey);
 
   // Mag-generate ng chat token para pwedeng mag-usap user at admin
-  const chatToken = createChatToken();
-  activeChatSessions.set(userKey, {
-    token: chatToken,
-    userChatId: userKey,
-    userLabel,
-    deviceId: cleanDeviceId,
-    active: true,
-    openedAt: new Date().toISOString(),
-  });
+  const session = openUserChatSession(userKey, userLabel, cleanDeviceId);
 
   await sendMessage(
     targetChatId,
-    `Sorry, your GCash payment proof/reference for Device ID ${cleanDeviceId} could not be verified or was rejected.\n\nA chat token (#${chatToken}) is now open—you can reply directly here if you have questions or want to clarify your payment.\n\nYou can also double-check your ₱${PAYMENT_AMOUNT} payment to ${GCASH_NUMBER} (${GCASH_NAME}), then send /generate or enter your Device ID again.`
+    `Sorry, your GCash payment proof/reference for Device ID ${cleanDeviceId} could not be verified or was rejected.\n\nA chat token (#${session.token}) is now open—you can reply directly here if you have questions or want to clarify your payment.\n\nYou can also double-check your ₱${PAYMENT_AMOUNT} payment to ${GCASH_NUMBER} (${GCASH_NAME}), then send /generate or enter your Device ID again.`
   );
 
   await sendMessage(
     adminChatId,
-    `❌ Rejected payment request for Device ID: ${cleanDeviceId}\nUser: ${userLabel}\nChat Token: #${chatToken}\n\nClick "Chat User" below to open the chat session and message the user directly.`,
-    buildRejectedChatKeyboard(chatToken)
+    `❌ Rejected payment request for Device ID: ${cleanDeviceId}\nUser: ${userLabel}\nChat Token: #${session.token}\n\nClick "Chat User" below to open the chat session and message the user directly.`,
+    buildOpenChatKeyboard(session.token)
   );
 
-  return chatToken;
+  return session.token;
 }
 
 module.exports = async (req, res) => {
@@ -542,7 +552,7 @@ module.exports = async (req, res) => {
             fromChatId,
             messageId,
             `Status: REJECTED (${targetDeviceId}) | Token: #${chatToken}`,
-            buildRejectedChatKeyboard(chatToken)
+            buildOpenChatKeyboard(chatToken)
           );
         }
       } else {
@@ -660,12 +670,12 @@ module.exports = async (req, res) => {
       return res.status(200).send("OK");
     }
 
-    // User → Admin relay kapag may active chat token ang user at hindi nagsisimula ng bagong command (/start, /generate, /help)
+    // User → Admin relay kapag may active chat token ang user at hindi nagsisimula ng bagong command (/start, /generate, /openchat, /help)
     const activeUserSession = getActiveSessionByUser(chatKey);
     if (
       chatKey !== String(ADMIN_CHAT_ID) &&
       activeUserSession &&
-      !["/start", "/generate", "/help"].includes(text)
+      !["/start", "/generate", "/openchat", "/help"].includes(text)
     ) {
       activeUserSession.userLabel = userLabel;
       activeChatSessions.set(chatKey, activeUserSession);
@@ -700,12 +710,28 @@ module.exports = async (req, res) => {
       pendingRequests.delete(chatKey);
       await sendMessage(
         chatId,
-        `Good day. Welcome to the GB Eraser License Activation Service.\n\nDownload App:\n${APP_DOWNLOAD_URL}\n\nPlease send /generate to initiate activation code generation, or /help to view available commands.`
+        `Good day. Welcome to the GB Eraser License Activation Service.\n\nDownload App:\n${APP_DOWNLOAD_URL}\n\nPlease send /generate to initiate activation code generation, /openchat to message support directly, or /help to view available commands.`
       );
+    } else if (text === "/openchat") {
+      const deviceCtx = currentState?.deviceId || "GENERAL";
+      const session = openUserChatSession(chatKey, userLabel, deviceCtx);
+
+      await sendMessage(
+        chatId,
+        `💬 Direct chat request opened (Token #${session.token}).\n\nYou can type your message or send a screenshot here—it will be forwarded to support once connected.`
+      );
+
+      if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
+        await sendMessage(
+          ADMIN_CHAT_ID,
+          `💬 User requested direct chat:\nUser: ${userLabel}\nDevice ID: ${session.deviceId}\nChat Token: #${session.token}\n\nClick "Chat User" below to open the chat session.`,
+          buildOpenChatKeyboard(session.token)
+        );
+      }
     } else if (text === "/help") {
       await sendMessage(
         chatId,
-        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/endchat - Close active chat token (Admin only)\n/debugenv - Check GitHub env status (Admin only)\n/help - Display this command list"
+        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/openchat - Open a direct chat session with admin\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/endchat - Close active chat token (Admin only)\n/debugenv - Check GitHub env status (Admin only)\n/help - Display this command list"
       );
     } else if (text === "/debugenv") {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
