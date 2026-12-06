@@ -767,7 +767,7 @@ module.exports = async (req, res) => {
       });
       await sendMessage(
         chatId,
-        "Kindly provide your Android Device ID (alphanumeric characters and hyphens only, 8 characters)."
+        "Kindly provide your Android Device ID (alphanumeric characters and hyphens only, 4 to 80 characters)."
       );
     } else if (/^\/approve(\s|$)/i.test(text)) {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
