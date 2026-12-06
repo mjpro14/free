@@ -24,6 +24,50 @@ const APP_DOWNLOAD_URL =
 // In-memory pending requests (chatId -> { step, deviceId, refNo, photoFileId })
 const pendingRequests = new Map();
 
+// Active chat tokens / relay sessions:
+// userChatId (string) -> { token, userChatId, deviceId, active, openedAt }
+const activeChatSessions = new Map();
+
+// Admin currently selected chat target:
+// adminChatId (string) -> { token, userChatId, deviceId }
+const adminActiveTargets = new Map();
+
+function createChatToken() {
+  return crypto.randomBytes(4).toString("hex").toUpperCase(); // e.g. 8-char token
+}
+
+function getActiveSessionByUser(userChatId) {
+  const session = activeChatSessions.get(String(userChatId));
+  if (session && session.active) return session;
+  return null;
+}
+
+function getActiveSessionByToken(token) {
+  if (!token) return null;
+  for (const session of activeChatSessions.values()) {
+    if (session.token === token && session.active) {
+      return session;
+    }
+  }
+  return null;
+}
+
+function closeChatToken(userChatId, reason = "closed") {
+  const key = String(userChatId);
+  const session = activeChatSessions.get(key);
+  if (session) {
+    session.active = false;
+    session.closedReason = reason;
+    activeChatSessions.set(key, session);
+  }
+
+  for (const [adminId, target] of adminActiveTargets.entries()) {
+    if (String(target.userChatId) === key) {
+      adminActiveTargets.delete(adminId);
+    }
+  }
+}
+
 function hasGithubConfig() {
   return Boolean(
     GITHUB_TOKEN.length > 0 &&
@@ -201,12 +245,12 @@ async function answerCallbackQuery(callbackQueryId, text = "", showAlert = false
   });
 }
 
-async function clearMessageButtons(chatId, messageId, statusSuffix = "") {
+async function clearMessageButtons(chatId, messageId, statusSuffix = "", extraMarkup = null) {
   try {
     await telegramRequest("editMessageReplyMarkup", {
       chat_id: chatId,
       message_id: messageId,
-      reply_markup: { inline_keyboard: [] },
+      reply_markup: extraMarkup || { inline_keyboard: [] },
     });
 
     if (statusSuffix) {
@@ -230,6 +274,32 @@ function buildApprovalKeyboard(targetChatId, targetDeviceId) {
         {
           text: "❌ Reject",
           callback_data: `reject:${targetChatId}:${safeDeviceId}`,
+        },
+      ],
+    ],
+  };
+}
+
+function buildRejectedChatKeyboard(token) {
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: "💬 Chat User",
+          callback_data: `openchat:${token}`,
+        },
+      ],
+    ],
+  };
+}
+
+function buildCloseChatKeyboard(token) {
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: "🔒 Close Chat",
+          callback_data: `closechat:${token}`,
         },
       ],
     ],
@@ -264,6 +334,9 @@ async function deliverActivationCode(chatId, deviceId, refNo = "N/A") {
     console.error("Failed to write GitHub .txt log:", err);
   }
 
+  // Isara ang chat token kung sakaling naka-open
+  closeChatToken(String(chatId), "approved");
+
   await sendMessage(
     chatId,
     `Payment verified. Your activation code has been successfully generated.\n\nDevice ID:\n${deviceId}\n\nActivation Code:\n${activationCode}\n\nDownload App:\n${APP_DOWNLOAD_URL}\n\nThank you for using our service. For any donations, you may send through GCash: ${GCASH_NUMBER}`
@@ -290,17 +363,31 @@ async function handleApproval(adminChatId, targetChatId, targetDeviceId, explici
 
 async function handleRejection(adminChatId, targetChatId, targetDeviceId) {
   const cleanDeviceId = String(targetDeviceId || "").toUpperCase();
-  pendingRequests.delete(String(targetChatId));
+  const userKey = String(targetChatId);
+  pendingRequests.delete(userKey);
+
+  // Mag-generate ng chat token para pwedeng mag-usap user at admin
+  const chatToken = createChatToken();
+  activeChatSessions.set(userKey, {
+    token: chatToken,
+    userChatId: userKey,
+    deviceId: cleanDeviceId,
+    active: true,
+    openedAt: new Date().toISOString(),
+  });
 
   await sendMessage(
     targetChatId,
-    `Sorry, your GCash payment proof/reference for Device ID ${cleanDeviceId} could not be verified or was rejected.\n\nPlease double-check your ₱${PAYMENT_AMOUNT} payment to ${GCASH_NUMBER} (${GCASH_NAME}), then send /generate or enter your Device ID again to submit a valid reference number or screenshot.`
+    `Sorry, your GCash payment proof/reference for Device ID ${cleanDeviceId} could not be verified or was rejected.\n\nA chat token (#${chatToken}) is now open—you can reply directly here if you have questions or want to clarify your payment.\n\nYou can also double-check your ₱${PAYMENT_AMOUNT} payment to ${GCASH_NUMBER} (${GCASH_NAME}), then send /generate or enter your Device ID again.`
   );
 
   await sendMessage(
     adminChatId,
-    `❌ Rejected payment request for Device ID: ${cleanDeviceId} (User Chat ID: ${targetChatId}).`
+    `❌ Rejected payment request for Device ID: ${cleanDeviceId} (User Chat ID: ${targetChatId}).\nChat Token: #${chatToken}\n\nClick "Chat User" below to open the chat session and message the user directly.`,
+    buildRejectedChatKeyboard(chatToken)
   );
+
+  return chatToken;
 }
 
 module.exports = async (req, res) => {
@@ -315,7 +402,7 @@ module.exports = async (req, res) => {
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
 
-    // 1. Handle Inline Button Clicks (Approve / Reject)
+    // 1. Handle Inline Button Clicks (Approve / Reject / Open Chat / Close Chat)
     if (body?.callback_query) {
       const cq = body.callback_query;
       const cqId = cq.id;
@@ -328,7 +415,79 @@ module.exports = async (req, res) => {
         return res.status(200).send("OK");
       }
 
-      const [action, targetChatId, targetDeviceId] = data.split(":");
+      const parts = data.split(":");
+      const action = parts[0];
+
+      if (action === "openchat") {
+        const token = parts[1];
+        const session = getActiveSessionByToken(token);
+
+        if (!session) {
+          await answerCallbackQuery(cqId, "Chat token expired or closed.", true);
+          return res.status(200).send("OK");
+        }
+
+        adminActiveTargets.set(fromChatId, {
+          token: session.token,
+          userChatId: session.userChatId,
+          deviceId: session.deviceId,
+        });
+
+        await answerCallbackQuery(cqId, `Chat opened (#${session.token})`);
+
+        if (messageId) {
+          await clearMessageButtons(
+            fromChatId,
+            messageId,
+            "",
+            buildCloseChatKeyboard(session.token)
+          );
+        }
+
+        await sendMessage(
+          fromChatId,
+          `💬 Chat Token #${session.token} is now OPEN.\nUser Chat ID: ${session.userChatId}\nDevice ID: ${session.deviceId}\n\nAny text or photo you send next will be relayed directly to this user. Replies from the user will also be forwarded here.\nSend /endchat or click "Close Chat" to end.`,
+          buildCloseChatKeyboard(session.token)
+        );
+
+        await sendMessage(
+          session.userChatId,
+          `💬 Support has opened chat token #${session.token} for Device ID ${session.deviceId}. You may send your message here.`
+        );
+
+        return res.status(200).send("OK");
+      }
+
+      if (action === "closechat") {
+        const token = parts[1];
+        const session = getActiveSessionByToken(token);
+
+        if (!session) {
+          await answerCallbackQuery(cqId, "Chat is already closed.");
+          return res.status(200).send("OK");
+        }
+
+        closeChatToken(session.userChatId, "closed_by_admin");
+        await answerCallbackQuery(cqId, `Chat #${token} closed.`);
+
+        if (messageId) {
+          await clearMessageButtons(fromChatId, messageId, "");
+        }
+
+        await sendMessage(
+          fromChatId,
+          `🔒 Chat Token #${token} (User: ${session.userChatId}) has been closed.`
+        );
+
+        await sendMessage(
+          session.userChatId,
+          `🔒 Chat session #${token} has been closed by support.`
+        );
+
+        return res.status(200).send("OK");
+      }
+
+      const [, targetChatId, targetDeviceId] = parts;
 
       if (!targetChatId || !targetDeviceId) {
         await answerCallbackQuery(cqId, "Invalid button data.", true);
@@ -347,12 +506,13 @@ module.exports = async (req, res) => {
         }
       } else if (action === "reject") {
         await answerCallbackQuery(cqId, "Rejecting...");
-        await handleRejection(fromChatId, targetChatId, targetDeviceId);
+        const chatToken = await handleRejection(fromChatId, targetChatId, targetDeviceId);
         if (messageId) {
           await clearMessageButtons(
             fromChatId,
             messageId,
-            `Status: REJECTED (${targetDeviceId})`
+            `Status: REJECTED (${targetDeviceId}) | Token: #${chatToken}`,
+            buildRejectedChatKeyboard(chatToken)
           );
         }
       } else {
@@ -375,6 +535,61 @@ module.exports = async (req, res) => {
 
     // I-record ang user sa GitHub tuwing magme-message sila
     await registerUserChatId(chatKey);
+
+    // Handle /endchat command for Admin
+    if (chatKey === String(ADMIN_CHAT_ID) && text === "/endchat") {
+      const currentTarget = adminActiveTargets.get(chatKey);
+      if (!currentTarget) {
+        await sendMessage(chatId, "No active chat token is currently open.");
+      } else {
+        closeChatToken(currentTarget.userChatId, "closed_by_admin");
+        await sendMessage(
+          chatId,
+          `🔒 Closed Chat Token #${currentTarget.token} with User ${currentTarget.userChatId}.`
+        );
+        await sendMessage(
+          currentTarget.userChatId,
+          `🔒 Chat session #${currentTarget.token} has been closed by support.`
+        );
+      }
+      return res.status(200).send("OK");
+    }
+
+    // Admin → User relay kapag naka-open ang chat token at hindi command ang text
+    if (
+      chatKey === String(ADMIN_CHAT_ID) &&
+      !text.startsWith("/") &&
+      adminActiveTargets.has(chatKey)
+    ) {
+      const target = adminActiveTargets.get(chatKey);
+      const session = getActiveSessionByUser(target.userChatId);
+
+      if (!session) {
+        adminActiveTargets.delete(chatKey);
+        await sendMessage(
+          chatId,
+          `Chat Token #${target.token} is no longer active.`
+        );
+        return res.status(200).send("OK");
+      }
+
+      if (highestResPhoto) {
+        await sendPhoto(
+          target.userChatId,
+          highestResPhoto.file_id,
+          `💬 Support [#${session.token}]:${caption ? `\n${caption}` : ""}`
+        );
+        await sendMessage(chatId, `📤 Sent photo to User ${target.userChatId} (#${session.token}).`);
+      } else if (text) {
+        await sendMessage(
+          target.userChatId,
+          `💬 Support [#${session.token}]:\n${text}`
+        );
+        await sendMessage(chatId, `📤 Sent to User ${target.userChatId} (#${session.token}).`);
+      }
+
+      return res.status(200).send("OK");
+    }
 
     const currentState = pendingRequests.get(chatKey);
 
@@ -407,6 +622,37 @@ module.exports = async (req, res) => {
       return res.status(200).send("OK");
     }
 
+    // User → Admin relay kapag may active chat token ang user at hindi nagsisimula ng bagong command (/start, /generate, /help)
+    const activeUserSession = getActiveSessionByUser(chatKey);
+    if (
+      chatKey !== String(ADMIN_CHAT_ID) &&
+      activeUserSession &&
+      !["/start", "/generate", "/help"].includes(text)
+    ) {
+      const relayHeader = `💬 User Reply [Token #${activeUserSession.token}]\nUser Chat ID: ${chatKey}\nDevice ID: ${activeUserSession.deviceId}`;
+
+      if (highestResPhoto) {
+        await sendPhoto(
+          ADMIN_CHAT_ID,
+          highestResPhoto.file_id,
+          `${relayHeader}${caption ? `\nMessage: ${caption}` : ""}`,
+          buildCloseChatKeyboard(activeUserSession.token)
+        );
+      } else if (text) {
+        await sendMessage(
+          ADMIN_CHAT_ID,
+          `${relayHeader}\nMessage:\n${text}`,
+          buildCloseChatKeyboard(activeUserSession.token)
+        );
+      }
+
+      await sendMessage(
+        chatId,
+        `✅ Sent to support (Token #${activeUserSession.token}).`
+      );
+      return res.status(200).send("OK");
+    }
+
     if (!text) return res.status(200).send("OK");
 
     if (text === "/start") {
@@ -418,7 +664,7 @@ module.exports = async (req, res) => {
     } else if (text === "/help") {
       await sendMessage(
         chatId,
-        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/debugenv - Check GitHub env status (Admin only)\n/help - Display this command list"
+        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/endchat - Close active chat token (Admin only)\n/debugenv - Check GitHub env status (Admin only)\n/help - Display this command list"
       );
     } else if (text === "/debugenv") {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
@@ -440,6 +686,7 @@ module.exports = async (req, res) => {
         );
       }
     } else if (text === "/generate") {
+      closeChatToken(chatKey, "restarted_generate");
       pendingRequests.set(chatKey, {
         step: "awaiting_device_id",
         deviceId: null,
