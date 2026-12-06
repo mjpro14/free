@@ -21,16 +21,34 @@ const GCASH_QR_IMAGE_URL = (process.env.GCASH_QR_IMAGE_URL || "").trim();
 const APP_DOWNLOAD_URL =
   "https://www.mediafire.com/file/f4x94zzu77glkwt/GB-Passcode-Eraser-v2.6.apk/file";
 
-// In-memory pending requests (chatId -> { step, deviceId, refNo, photoFileId })
+// In-memory pending requests (chatId -> { step, deviceId, userLabel, refNo, photoFileId })
 const pendingRequests = new Map();
 
 // Active chat tokens / relay sessions:
-// userChatId (string) -> { token, userChatId, deviceId, active, openedAt }
+// userChatId (string) -> { token, userChatId, userLabel, deviceId, active, openedAt }
 const activeChatSessions = new Map();
 
 // Admin currently selected chat target:
-// adminChatId (string) -> { token, userChatId, deviceId }
+// adminChatId (string) -> { token, userChatId, userLabel, deviceId }
 const adminActiveTargets = new Map();
+
+function getUserLabel(fromObj, fallbackId = "") {
+  const idStr = String(fromObj?.id || fallbackId || "");
+  if (!fromObj) return idStr ? `ID: ${idStr}` : "Unknown User";
+
+  const fullName = [fromObj.first_name, fromObj.last_name]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+
+  if (fromObj.username) {
+    return fullName
+      ? `@${fromObj.username} (${fullName}) | ID: ${idStr}`
+      : `@${fromObj.username} | ID: ${idStr}`;
+  }
+
+  return fullName ? `${fullName} | ID: ${idStr}` : `ID: ${idStr}`;
+}
 
 function createChatToken() {
   return crypto.randomBytes(4).toString("hex").toUpperCase(); // e.g. 8-char token
@@ -150,8 +168,8 @@ async function writeGithubFile(filePath, newContent, sha, commitMessage) {
   }
 }
 
-// I-save ang bagong user Chat ID sa GitHub para sa Send All (/broadcast)
-async function registerUserChatId(chatId) {
+// I-save ang bagong user Chat ID + info sa GitHub para sa Send All (/broadcast)
+async function registerUserChatId(chatId, fromObj = null) {
   const idStr = String(chatId);
   if (idStr === String(ADMIN_CHAT_ID) || !hasGithubConfig()) return;
 
@@ -159,15 +177,20 @@ async function registerUserChatId(chatId) {
     const file = await fetchGithubFile(GITHUB_USERS_PATH);
     if (file.missing) return;
 
-    const existingIds = file.content
+    const lines = file.content
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
 
+    const existingIds = lines
+      .map((line) => line.split("|")[0].trim())
+      .filter(Boolean);
+
     if (existingIds.includes(idStr)) return;
 
-    existingIds.push(idStr);
-    const updatedText = existingIds.join("\n") + "\n";
+    const label = getUserLabel(fromObj, idStr);
+    lines.push(`${idStr} | ${label}`);
+    const updatedText = lines.join("\n") + "\n";
 
     await writeGithubFile(
       GITHUB_USERS_PATH,
@@ -346,6 +369,7 @@ async function deliverActivationCode(chatId, deviceId, refNo = "N/A") {
 async function handleApproval(adminChatId, targetChatId, targetDeviceId, explicitRefNo = null) {
   const cleanDeviceId = String(targetDeviceId || "").toUpperCase();
   const existingReq = pendingRequests.get(String(targetChatId));
+  const userLabel = existingReq?.userLabel || `ID: ${targetChatId}`;
   const refNo =
     explicitRefNo ||
     (existingReq && existingReq.deviceId === cleanDeviceId && existingReq.refNo
@@ -357,13 +381,15 @@ async function handleApproval(adminChatId, targetChatId, targetDeviceId, explici
 
   await sendMessage(
     adminChatId,
-    `✅ Approved and sent activation code for Device ID: ${cleanDeviceId} (Ref: ${refNo}) to Chat ID: ${targetChatId}.`
+    `✅ Approved and sent activation code for Device ID: ${cleanDeviceId} (Ref: ${refNo}) to User: ${userLabel}.`
   );
 }
 
 async function handleRejection(adminChatId, targetChatId, targetDeviceId) {
   const cleanDeviceId = String(targetDeviceId || "").toUpperCase();
   const userKey = String(targetChatId);
+  const existingReq = pendingRequests.get(userKey);
+  const userLabel = existingReq?.userLabel || `ID: ${userKey}`;
   pendingRequests.delete(userKey);
 
   // Mag-generate ng chat token para pwedeng mag-usap user at admin
@@ -371,6 +397,7 @@ async function handleRejection(adminChatId, targetChatId, targetDeviceId) {
   activeChatSessions.set(userKey, {
     token: chatToken,
     userChatId: userKey,
+    userLabel,
     deviceId: cleanDeviceId,
     active: true,
     openedAt: new Date().toISOString(),
@@ -383,7 +410,7 @@ async function handleRejection(adminChatId, targetChatId, targetDeviceId) {
 
   await sendMessage(
     adminChatId,
-    `❌ Rejected payment request for Device ID: ${cleanDeviceId} (User Chat ID: ${targetChatId}).\nChat Token: #${chatToken}\n\nClick "Chat User" below to open the chat session and message the user directly.`,
+    `❌ Rejected payment request for Device ID: ${cleanDeviceId}\nUser: ${userLabel}\nChat Token: #${chatToken}\n\nClick "Chat User" below to open the chat session and message the user directly.`,
     buildRejectedChatKeyboard(chatToken)
   );
 
@@ -427,9 +454,11 @@ module.exports = async (req, res) => {
           return res.status(200).send("OK");
         }
 
+        const userLabel = session.userLabel || `ID: ${session.userChatId}`;
         adminActiveTargets.set(fromChatId, {
           token: session.token,
           userChatId: session.userChatId,
+          userLabel,
           deviceId: session.deviceId,
         });
 
@@ -446,7 +475,7 @@ module.exports = async (req, res) => {
 
         await sendMessage(
           fromChatId,
-          `💬 Chat Token #${session.token} is now OPEN.\nUser Chat ID: ${session.userChatId}\nDevice ID: ${session.deviceId}\n\nAny text or photo you send next will be relayed directly to this user. Replies from the user will also be forwarded here.\nSend /endchat or click "Close Chat" to end.`,
+          `💬 Chat Token #${session.token} is now OPEN.\nUser: ${userLabel}\nDevice ID: ${session.deviceId}\n\nAny text or photo you send next will be relayed directly to this user. Replies from the user will also be forwarded here.\nSend /endchat or click "Close Chat" to end.`,
           buildCloseChatKeyboard(session.token)
         );
 
@@ -467,6 +496,7 @@ module.exports = async (req, res) => {
           return res.status(200).send("OK");
         }
 
+        const userLabel = session.userLabel || `ID: ${session.userChatId}`;
         closeChatToken(session.userChatId, "closed_by_admin");
         await answerCallbackQuery(cqId, `Chat #${token} closed.`);
 
@@ -476,7 +506,7 @@ module.exports = async (req, res) => {
 
         await sendMessage(
           fromChatId,
-          `🔒 Chat Token #${token} (User: ${session.userChatId}) has been closed.`
+          `🔒 Chat Token #${token} (${userLabel}) has been closed.`
         );
 
         await sendMessage(
@@ -528,13 +558,15 @@ module.exports = async (req, res) => {
 
     const chatId = message.chat.id;
     const chatKey = String(chatId);
+    const sender = message.from;
+    const userLabel = getUserLabel(sender, chatKey);
     const text = typeof message.text === "string" ? message.text.trim() : "";
     const caption = typeof message.caption === "string" ? message.caption.trim() : "";
     const photos = Array.isArray(message.photo) ? message.photo : [];
     const highestResPhoto = photos.length > 0 ? photos[photos.length - 1] : null;
 
     // I-record ang user sa GitHub tuwing magme-message sila
-    await registerUserChatId(chatKey);
+    await registerUserChatId(chatKey, sender);
 
     // Handle /endchat command for Admin
     if (chatKey === String(ADMIN_CHAT_ID) && text === "/endchat") {
@@ -545,7 +577,7 @@ module.exports = async (req, res) => {
         closeChatToken(currentTarget.userChatId, "closed_by_admin");
         await sendMessage(
           chatId,
-          `🔒 Closed Chat Token #${currentTarget.token} with User ${currentTarget.userChatId}.`
+          `🔒 Closed Chat Token #${currentTarget.token} with ${currentTarget.userLabel || `User ${currentTarget.userChatId}`}.`
         );
         await sendMessage(
           currentTarget.userChatId,
@@ -573,25 +605,30 @@ module.exports = async (req, res) => {
         return res.status(200).send("OK");
       }
 
+      const targetLabel = target.userLabel || session.userLabel || `User ${target.userChatId}`;
+
       if (highestResPhoto) {
         await sendPhoto(
           target.userChatId,
           highestResPhoto.file_id,
           `💬 Support [#${session.token}]:${caption ? `\n${caption}` : ""}`
         );
-        await sendMessage(chatId, `📤 Sent photo to User ${target.userChatId} (#${session.token}).`);
+        await sendMessage(chatId, `📤 Sent photo to ${targetLabel} (#${session.token}).`);
       } else if (text) {
         await sendMessage(
           target.userChatId,
           `💬 Support [#${session.token}]:\n${text}`
         );
-        await sendMessage(chatId, `📤 Sent to User ${target.userChatId} (#${session.token}).`);
+        await sendMessage(chatId, `📤 Sent to ${targetLabel} (#${session.token}).`);
       }
 
       return res.status(200).send("OK");
     }
 
     const currentState = pendingRequests.get(chatKey);
+    if (currentState) {
+      currentState.userLabel = userLabel;
+    }
 
     // Kapag nag-upload ng photo ang user habang naghihintay ng payment reference/screenshot
     if (currentState?.step === "awaiting_ref_no" && highestResPhoto) {
@@ -601,6 +638,7 @@ module.exports = async (req, res) => {
 
       currentState.step = "awaiting_admin_approval";
       currentState.refNo = refLabel;
+      currentState.userLabel = userLabel;
       currentState.photoFileId = highestResPhoto.file_id;
       pendingRequests.set(chatKey, currentState);
 
@@ -614,7 +652,7 @@ module.exports = async (req, res) => {
         await sendPhoto(
           ADMIN_CHAT_ID,
           highestResPhoto.file_id,
-          `GCash Payment Screenshot Submitted:\nUser Chat ID: ${chatId}\nDevice ID: ${currentState.deviceId}\nNote/Ref: ${refLabel}\nAmount: ₱${PAYMENT_AMOUNT}\nGCash: ${GCASH_NUMBER}`,
+          `GCash Payment Screenshot Submitted:\nUser: ${userLabel}\nDevice ID: ${currentState.deviceId}\nNote/Ref: ${refLabel}\nAmount: ₱${PAYMENT_AMOUNT}\nGCash: ${GCASH_NUMBER}`,
           keyboard
         );
       }
@@ -629,7 +667,10 @@ module.exports = async (req, res) => {
       activeUserSession &&
       !["/start", "/generate", "/help"].includes(text)
     ) {
-      const relayHeader = `💬 User Reply [Token #${activeUserSession.token}]\nUser Chat ID: ${chatKey}\nDevice ID: ${activeUserSession.deviceId}`;
+      activeUserSession.userLabel = userLabel;
+      activeChatSessions.set(chatKey, activeUserSession);
+
+      const relayHeader = `💬 User Reply [Token #${activeUserSession.token}]\nUser: ${userLabel}\nDevice ID: ${activeUserSession.deviceId}`;
 
       if (highestResPhoto) {
         await sendPhoto(
@@ -690,6 +731,7 @@ module.exports = async (req, res) => {
       pendingRequests.set(chatKey, {
         step: "awaiting_device_id",
         deviceId: null,
+        userLabel,
         refNo: null,
         photoFileId: null,
       });
@@ -802,7 +844,7 @@ module.exports = async (req, res) => {
           const file = await fetchGithubFile(GITHUB_USERS_PATH);
           const userIds = file.content
             .split(/\r?\n/)
-            .map((line) => line.trim())
+            .map((line) => line.split("|")[0].trim())
             .filter(Boolean);
 
           if (userIds.length === 0) {
@@ -848,6 +890,7 @@ module.exports = async (req, res) => {
         } else {
           currentState.step = "awaiting_admin_approval";
           currentState.refNo = refNo;
+          currentState.userLabel = userLabel;
           pendingRequests.set(chatKey, currentState);
 
           await sendMessage(
@@ -859,7 +902,7 @@ module.exports = async (req, res) => {
             const keyboard = buildApprovalKeyboard(chatId, currentState.deviceId);
             await sendMessage(
               ADMIN_CHAT_ID,
-              `GCash Payment Reference Submitted:\nUser Chat ID: ${chatId}\nDevice ID: ${currentState.deviceId}\nReference No.: ${refNo}\nAmount: ₱${PAYMENT_AMOUNT}\nGCash: ${GCASH_NUMBER}`,
+              `GCash Payment Reference Submitted:\nUser: ${userLabel}\nDevice ID: ${currentState.deviceId}\nReference No.: ${refNo}\nAmount: ₱${PAYMENT_AMOUNT}\nGCash: ${GCASH_NUMBER}`,
               keyboard
             );
           }
@@ -876,6 +919,7 @@ module.exports = async (req, res) => {
           pendingRequests.set(chatKey, {
             step: "awaiting_ref_no",
             deviceId,
+            userLabel,
             refNo: null,
             photoFileId: null,
           });
