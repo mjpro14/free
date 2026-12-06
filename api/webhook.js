@@ -579,7 +579,7 @@ module.exports = async (req, res) => {
     await registerUserChatId(chatKey, sender);
 
     // Handle /endchat command for Admin
-    if (chatKey === String(ADMIN_CHAT_ID) && text === "/endchat") {
+    if (chatKey === String(ADMIN_CHAT_ID) && /^\/endchat(\s|$)/i.test(text)) {
       const currentTarget = adminActiveTargets.get(chatKey);
       if (!currentTarget) {
         await sendMessage(chatId, "No active chat token is currently open.");
@@ -670,12 +670,13 @@ module.exports = async (req, res) => {
       return res.status(200).send("OK");
     }
 
-    // User → Admin relay kapag may active chat token ang user at hindi nagsisimula ng bagong command (/start, /generate, /openchat, /help)
+    // User → Admin relay kapag may active chat token ang user at hindi nagsisimula ng bagong command
+    const isBotCommand = /^\/(start|generate|openchat|help)(\s|$)/i.test(text);
     const activeUserSession = getActiveSessionByUser(chatKey);
     if (
       chatKey !== String(ADMIN_CHAT_ID) &&
       activeUserSession &&
-      !["/start", "/generate", "/openchat", "/help"].includes(text)
+      !isBotCommand
     ) {
       activeUserSession.userLabel = userLabel;
       activeChatSessions.set(chatKey, activeUserSession);
@@ -706,13 +707,14 @@ module.exports = async (req, res) => {
 
     if (!text) return res.status(200).send("OK");
 
-    if (text === "/start") {
+    if (/^\/start(\s|$)/i.test(text)) {
       pendingRequests.delete(chatKey);
       await sendMessage(
         chatId,
         `Good day. Welcome to the GB Eraser License Activation Service.\n\nDownload App:\n${APP_DOWNLOAD_URL}\n\nPlease send /generate to initiate activation code generation, /openchat to message support directly, or /help to view available commands.`
       );
-    } else if (text === "/openchat") {
+    } else if (/^\/openchat(\s|$)/i.test(text)) {
+      const initialNote = text.replace(/^\/openchat\s*/i, "").trim();
       const deviceCtx = currentState?.deviceId || "GENERAL";
       const session = openUserChatSession(chatKey, userLabel, deviceCtx);
 
@@ -724,16 +726,18 @@ module.exports = async (req, res) => {
       if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
         await sendMessage(
           ADMIN_CHAT_ID,
-          `💬 User requested direct chat:\nUser: ${userLabel}\nDevice ID: ${session.deviceId}\nChat Token: #${session.token}\n\nClick "Chat User" below to open the chat session.`,
+          `💬 User requested direct chat:\nUser: ${userLabel}\nDevice ID: ${session.deviceId}\nChat Token: #${session.token}${
+            initialNote ? `\nInitial Message: ${initialNote}` : ""
+          }\n\nClick "Chat User" below to open the chat session.`,
           buildOpenChatKeyboard(session.token)
         );
       }
-    } else if (text === "/help") {
+    } else if (/^\/help(\s|$)/i.test(text)) {
       await sendMessage(
         chatId,
         "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/openchat - Open a direct chat session with admin\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/endchat - Close active chat token (Admin only)\n/debugenv - Check GitHub env status (Admin only)\n/help - Display this command list"
       );
-    } else if (text === "/debugenv") {
+    } else if (/^\/debugenv(\s|$)/i.test(text)) {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
         await sendMessage(
           chatId,
@@ -752,7 +756,7 @@ module.exports = async (req, res) => {
             `GITHUB_USERS_PATH: ${GITHUB_USERS_PATH}`
         );
       }
-    } else if (text === "/generate") {
+    } else if (/^\/generate(\s|$)/i.test(text)) {
       closeChatToken(chatKey, "restarted_generate");
       pendingRequests.set(chatKey, {
         step: "awaiting_device_id",
@@ -765,7 +769,7 @@ module.exports = async (req, res) => {
         chatId,
         "Kindly provide your Android Device ID (alphanumeric characters and hyphens only, 4 to 80 characters)."
       );
-    } else if (text.startsWith("/approve")) {
+    } else if (/^\/approve(\s|$)/i.test(text)) {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
         await sendMessage(
           chatId,
@@ -785,7 +789,7 @@ module.exports = async (req, res) => {
           await handleApproval(chatId, targetChatId, targetDeviceId, parts[3] || null);
         }
       }
-    } else if (text === "/log") {
+    } else if (/^\/log(\s|$)/i.test(text)) {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
         await sendMessage(
           chatId,
@@ -812,14 +816,14 @@ module.exports = async (req, res) => {
           );
         }
       }
-    } else if (text.startsWith("/msg")) {
+    } else if (/^\/msg(\s|$)/i.test(text)) {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
         await sendMessage(
           chatId,
           "This command is restricted to administrators only."
         );
       } else {
-        const match = text.match(/^\/msg\s+(\S+)\s+([\s\S]+)$/);
+        const match = text.match(/^\/msg\s+(\S+)\s+([\s\S]+)$/i);
 
         if (!match) {
           await sendMessage(
@@ -847,14 +851,14 @@ module.exports = async (req, res) => {
           }
         }
       }
-    } else if (text.startsWith("/broadcast")) {
+    } else if (/^\/broadcast(\s|$)/i.test(text)) {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
         await sendMessage(
           chatId,
           "This command is restricted to administrators only."
         );
       } else {
-        const broadcastMsg = text.replace(/^\/broadcast\s*/, "").trim();
+        const broadcastMsg = text.replace(/^\/broadcast\s*/i, "").trim();
 
         if (!broadcastMsg) {
           await sendMessage(
