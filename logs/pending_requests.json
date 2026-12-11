@@ -1,9 +1,37 @@
 {
   "8107143575": {
-    "step": "awaiting_ref_no",
+    "step": "awaiting_admin_approval",
     "deviceId": "YESRTFFHUUGGG",
     "userLabel": "@Dontyouthere (Unknown) | ID: 8107143575",
-    "refNo": null,
-    "photoFileId": null
+    "refNo": "818878",
+    "photoFileId": "AgACAgUAAxkBAAIEi2sbvjdnwQ69fs5mXukAASSD3NpSVwAC1hJrG_Jt2FQNFJ8DhMTsCgEAAwIAA3kAAz0E",
+    "paymentAnalysis": {
+      "analysisMethod": "Gemini Vision (gemini-3.5-flash-lite)",
+      "readable": true,
+      "amount": "40.00",
+      "totalAmountSent": "40.00",
+      "amounts": [
+        "40.00"
+      ],
+      "refNo": "818878",
+      "date": "08 Dec 2026, 10:25",
+      "provider": "MariBank Transaction Receipt",
+      "receiptType": "MariBank Transaction Receipt",
+      "paymentStatus": "Realtime",
+      "recipientName": "Mark John M. Gb Passcode",
+      "recipientNameMatches": false,
+      "recipientPhone": "09270613269",
+      "recipientMatches": true,
+      "looksLikeReceipt": false,
+      "assessment": "unclear",
+      "keywords": [],
+      "concerns": [
+        "Unusual recipient name including 'Gb Passcode'",
+        "Notes section contains 'GB Passcode' matching part of the recipient name, which is atypical"
+      ],
+      "ocrText": "MariBank Transaction Receipt PHP 40.00 From RHUSCHELL A. MariBank: *******5682 To Mark John M. Gb Passcode G-Xchange / GCash Mobile No.: 09270613269 Transfer Amount PHP 40.00 Transfer Fee FREE Total Amount PHP 40.00 Reference Number 818878 Transfer Method instaPay Processing Time Realtime Transaction Date & Time 08 Dec 2026, 10:25 Notes GB Passcode Receipt generated from MariBank app",
+      "visibleText": "MariBank Transaction Receipt PHP 40.00 From RHUSCHELL A. MariBank: *******5682 To Mark John M. Gb Passcode G-Xchange / GCash Mobile No.: 09270613269 Transfer Amount PHP 40.00 Transfer Fee FREE Total Amount PHP 40.00 Reference Number 818878 Transfer Method instaPay Processing Time Realtime Transaction Date & Time 08 Dec 2026, 10:25 Notes GB Passcode Receipt generated from MariBank app"
+    },
+    "duplicateRef": false
   }
 }
