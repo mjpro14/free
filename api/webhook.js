@@ -1,15 +1,16 @@
 const crypto = require("crypto");
-const Tesseract = require("tesseract.js");
-
 // Keep external services from holding a Vercel invocation open indefinitely.
 const EXTERNAL_TIMEOUT_MS = 10000;
-const OCR_TIMEOUT_MS = 18000;
+const OPENAI_VISION_TIMEOUT_MS = 15000;
 
 function fetchWithTimeout(url, options = {}, timeoutMs = EXTERNAL_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
+
+const OPENAI_API_KEY = (process.env.OPENAI_API_KEY || "").trim();
+const OPENAI_VISION_MODEL = (process.env.OPENAI_VISION_MODEL || "gpt-5.4-mini").trim();
 
 const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
@@ -326,67 +327,11 @@ function normalizePhone(value) {
   return digits;
 }
 
-function extractReference(text) {
-  const lines = String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (/(?:reference\s*(?:no\.?|number)?|ref\s*(?:no\.?|number)?|transaction\s*(?:id|no\.?|number))/i.test(line)) {
-      // First try the same line (GCash often prints "Ref No. 9048 266 705614").
-      let value = line.replace(/^.*?(?:reference\s*(?:no\.?|number)?|ref\s*(?:no\.?|number)?|transaction\s*(?:id|no\.?|number))\s*[:#-]?\s*/i, "");
-      value = value.replace(/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b.*$/i, "");
-      let candidate = value.toUpperCase().replace(/[^A-Z0-9]/g, "");
-      if (/^[A-Z0-9]{6,30}$/.test(candidate)) return candidate;
-
-      // MariBank OCR may place all row labels first and values in a later column.
-      // Search a bounded section after the reference label for the first standalone 6+ digit ID.
-      const labelIndex = text.toLowerCase().indexOf(line.toLowerCase());
-      const followingText = text.slice(labelIndex + line.length, labelIndex + line.length + 240);
-      const numericRef = followingText.match(/\b\d{6,10}\b/);
-      if (numericRef) return numericRef[0];
-      const nextLine = lines[i + 1] || "";
-      candidate = nextLine.toUpperCase().replace(/[^A-Z0-9]/g, "");
-      if (/^[A-Z0-9]{6,30}$/.test(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
-function extractPaymentFields(ocrText) {
-  const text = String(ocrText || "");
-  const amountCandidates = [
-    ...text.matchAll(/(?:PHP|₱|\bP\s*)\s*([0-9][0-9,]*\.\d{2})/gi),
-    ...text.matchAll(/\b([0-9][0-9,]*\.\d{2})\b/g),
-  ];
-  const amounts = [...new Set(amountCandidates.map((m) => m[1].replace(/,/g, "")))];
-  const refNo = extractReference(text);
-  const dateMatch = text.match(/\b(?:\d{1,2}\s+[A-Z]{3,9}\s+\d{4}|[A-Z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?:[, ]+\d{1,2}:\d{2}(?:\s*[AP]M)?)?/i);
-  const lower = text.toLowerCase();
-  const providers = ["gcash", "mariBank", "instapay", "maya", "bpi", "bdo", "unionbank"];
-  const provider = providers.find((name) => lower.includes(name.toLowerCase())) || null;
-  const phoneMatches = text.match(/(?:\+?63|0)\s*\d[\d\s-]{8,12}\d/g) || [];
-  const phones = [...new Set(phoneMatches.map(normalizePhone).filter((v) => /^09\d{9}$/.test(v)))];
-  const keywords = ["gcash", "maribank", "payment", "sent", "success", "successful", "completed", "transaction", "reference", "transfer amount", "total amount", "instapay", "receipt"]
-    .filter((word) => lower.includes(word));
-  const receiverMatch = text.match(/(?:to|recipient|receiver)[\s\S]{0,100}/i);
-  const recipientContext = receiverMatch ? receiverMatch[0] : "";
-  const recipientPhone = phones.find((phone) => normalizePhone(recipientContext).includes(phone)) || phones[phones.length - 1] || null;
-  const isMariBank = /maribank/i.test(text);
-  const isGcash = /gcash/i.test(text);
-  return {
-    amount: amounts.find((amount) => Number(amount) === Number(PAYMENT_AMOUNT)) || amounts[0] || null,
-    amounts,
-    refNo,
-    date: dateMatch ? dateMatch[0].trim() : null,
-    provider,
-    recipientPhone,
-    recipientMatches: recipientPhone === normalizePhone(GCASH_NUMBER),
-    receiptType: isMariBank ? "MariBank / InstaPay" : isGcash ? "GCash" : provider || "Unknown",
-    keywords,
-    looksLikeReceipt: Boolean(refNo && amounts.length && (provider || keywords.length >= 2)),
-  };
-}
-
 async function analyzeTelegramPhoto(fileId) {
+  if (!OPENAI_API_KEY) {
+    throw new Error("OPENAI_API_KEY is not configured; manual admin verification is required.");
+  }
+
   const fileInfo = await telegramRequest("getFile", { file_id: fileId });
   const filePath = fileInfo?.result?.file_path;
   if (!filePath) throw new Error("Telegram did not return a photo file path.");
@@ -401,37 +346,86 @@ async function analyzeTelegramPhoto(fileId) {
   if (!imageBuffer.length) throw new Error("Downloaded screenshot is empty.");
   if (imageBuffer.length > 8 * 1024 * 1024) throw new Error("Screenshot is larger than the 8 MB analysis limit.");
 
-  let worker = null;
-  let timeout;
-  let timedOut = false;
-  try {
-    // OCR is only an aid for the admin. It must never block the payment webhook indefinitely.
-    const ocrTask = (async () => {
-      worker = await Tesseract.createWorker("eng");
-      if (timedOut) {
-        await worker.terminate();
-        worker = null;
-        throw new Error("OCR analysis timed out; admin manual verification is required.");
-      }
-      const result = await worker.recognize(imageBuffer);
-      const ocrText = String(result?.data?.text || "").trim();
-      return { ...extractPaymentFields(ocrText), ocrText: ocrText.slice(0, 1800) };
-    })();
-    const deadline = new Promise((_, reject) => {
-      timeout = setTimeout(() => {
-        timedOut = true;
-        reject(new Error("OCR analysis timed out; admin manual verification is required."));
-      }, OCR_TIMEOUT_MS);
-    });
-    return await Promise.race([ocrTask, deadline]);
-  } finally {
-    if (timeout) clearTimeout(timeout);
-    if (worker) {
-      try { await worker.terminate(); } catch (err) { console.error("OCR worker cleanup failed:", err.message); }
-    }
-  }
-}
+  const extension = String(filePath).split(".").pop().toLowerCase();
+  const mimeType = extension === "png" ? "image/png" : extension === "webp" ? "image/webp" : "image/jpeg";
+  const imageDataUrl = `data:${mimeType};base64,${imageBuffer.toString("base64")}`;
+  const prompt = [
+    "Analyze this customer-provided payment screenshot for an administrator. Extract only details visibly present in the image.",
+    "Never claim that money was actually received. A screenshot can be edited or fabricated; this analysis is only preliminary screening and an admin must independently check the receiving payment account.",
+    "Return one JSON object with these keys:",
+    "readable (boolean), looksLikeReceipt (boolean), receiptType (string or null), paymentStatus (string or null), amount (string or null, digits and decimal only), refNo (string or null), date (string or null), recipientName (string or null), recipientPhone (string or null), visibleText (string, concise), concerns (array of strings), assessment (one of 'clear_receipt', 'unclear', 'not_a_receipt').",
+    "Do not guess missing values. Use null when a field is not legible or not shown. Do not treat a success label as proof of funds received. If the image is cropped, blurry, suspicious, or not clearly a payment receipt, set assessment to 'unclear' or 'not_a_receipt' and looksLikeReceipt to false."
+  ].join(" ");
 
+  const response = await fetchWithTimeout("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: OPENAI_VISION_MODEL,
+      max_completion_tokens: 500,
+      response_format: { type: "json_object" },
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: prompt },
+          { type: "image_url", image_url: { url: imageDataUrl, detail: "high" } },
+        ],
+      }],
+    }),
+  }, OPENAI_VISION_TIMEOUT_MS);
+
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = payload?.error?.message || `OpenAI Vision API returned HTTP ${response.status}`;
+    throw new Error(`OpenAI Vision analysis failed: ${message}`);
+  }
+  const content = payload?.choices?.[0]?.message?.content;
+  if (!content) throw new Error("OpenAI Vision returned an empty analysis.");
+
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    throw new Error("OpenAI Vision returned invalid JSON; manual admin verification is required.");
+  }
+
+  const amountText = parsed.amount == null ? null : String(parsed.amount).replace(/[^0-9.]/g, "");
+  const amount = amountText && /^\d+(\.\d{1,2})?$/.test(amountText) ? amountText : null;
+  const refNo = parsed.refNo == null ? null : String(parsed.refNo).toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const validRef = refNo && /^[A-Z0-9]{6,30}$/.test(refNo) ? refNo : null;
+  const recipientPhone = parsed.recipientPhone == null ? null : normalizePhone(parsed.recipientPhone);
+  const assessment = ["clear_receipt", "unclear", "not_a_receipt"].includes(parsed.assessment)
+    ? parsed.assessment
+    : "unclear";
+  const readable = parsed.readable === true;
+  const looksLikeReceipt = parsed.looksLikeReceipt === true && assessment === "clear_receipt";
+  const visibleText = String(parsed.visibleText || "").slice(0, 1800);
+  const concerns = Array.isArray(parsed.concerns) ? parsed.concerns.map(String).slice(0, 8) : [];
+
+  return {
+    analysisMethod: "OpenAI Vision",
+    readable,
+    amount,
+    amounts: amount ? [amount] : [],
+    refNo: validRef,
+    date: parsed.date == null ? null : String(parsed.date).slice(0, 100),
+    provider: parsed.receiptType == null ? null : String(parsed.receiptType).slice(0, 80),
+    receiptType: parsed.receiptType == null ? "Unknown" : String(parsed.receiptType).slice(0, 80),
+    paymentStatus: parsed.paymentStatus == null ? null : String(parsed.paymentStatus).slice(0, 80),
+    recipientName: parsed.recipientName == null ? null : String(parsed.recipientName).slice(0, 100),
+    recipientPhone: recipientPhone && /^09\d{9}$/.test(recipientPhone) ? recipientPhone : null,
+    recipientMatches: Boolean(recipientPhone && recipientPhone === normalizePhone(GCASH_NUMBER)),
+    looksLikeReceipt,
+    assessment,
+    keywords: [],
+    concerns,
+    ocrText: visibleText,
+    visibleText,
+  };
+}
 async function telegramRequest(method, payload) {
   const res = await fetchWithTimeout(`${TELEGRAM_API}/${method}`, {
     method: "POST",
@@ -827,16 +821,16 @@ module.exports = async (req, res) => {
       currentState.userLabel = userLabel;
     }
 
-    // Analyze uploaded payment screenshot with local Tesseract OCR.
-    // OCR is only a screening aid; it cannot prove that funds reached the recipient.
+    // Analyze uploaded payment screenshot with OpenAI Vision.
+    // AI analysis is only preliminary screening; it cannot prove that funds reached the recipient.
     if (currentState?.step === "awaiting_ref_no" && highestResPhoto) {
       let analysis = null;
       let analysisError = null;
       try {
         analysis = await analyzeTelegramPhoto(highestResPhoto.file_id);
       } catch (err) {
-        analysisError = err.message || "OCR analysis failed";
-        console.error("Payment screenshot OCR error:", err);
+        analysisError = err.message || "AI analysis failed";
+        console.error("Payment screenshot AI analysis error:", err);
       }
 
       const captionRef = caption.replace(/\s+/g, "").toUpperCase();
@@ -860,31 +854,33 @@ module.exports = async (req, res) => {
       await sendMessage(
         chatId,
         `Thank you. Your payment screenshot has been analyzed and submitted for verification.\n\n` +
-        `OCR amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
+        `AI-detected amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
         `Reference: ${refLabel}\n` +
         `Receipt type: ${analysis?.receiptType || "Unknown"}\n` +
         `Recipient number match: ${analysis?.recipientMatches ? "MATCH" : "Not confirmed"}\n` +
+        `AI receipt assessment: ${analysis?.assessment || "manual_review"}\n` +
         `Receipt indicators: ${analysis?.looksLikeReceipt ? "Found" : "Unclear"}\n` +
         `${duplicateRef ? "⚠️ This reference appears in a previous activation record.\n" : ""}` +
-        `\n${analysis?.looksLikeReceipt && analysis?.amount && analysis?.refNo ? "OCR screening completed; admin will still verify the actual transaction." : "Automatic screenshot analysis could not fully verify the receipt. Your screenshot has been sent for MANUAL admin verification."}\nPlease wait for confirmation. A screenshot alone does not confirm that payment was received.`
+        `\n${analysis?.looksLikeReceipt && analysis?.amount && analysis?.refNo ? "AI screening completed; admin will still verify the actual transaction." : "AI analysis could not fully verify the receipt. Your screenshot has been sent for MANUAL admin verification."}\nPlease wait for confirmation. A screenshot alone does not confirm that payment was received.`
       );
 
       if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
         const keyboard = buildApprovalKeyboard(chatId, currentState.deviceId);
         const details =
-          `PAYMENT SCREENSHOT ANALYSIS (OCR - NOT PAYMENT CONFIRMATION)\n` +
+          `PAYMENT SCREENSHOT ANALYSIS (OPENAI VISION - NOT PAYMENT CONFIRMATION)\n` +
           `User: ${userLabel}\nDevice ID: ${currentState.deviceId}\n` +
-          `OCR amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
+          `AI-detected amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
           `Expected amount: ₱${PAYMENT_AMOUNT}\nReference: ${refLabel}\n` +
           `Transaction date: ${analysis?.date || "Not detected"}\n` +
           `Receipt type: ${analysis?.receiptType || "Unknown"}\n` +
           `Recipient number: ${analysis?.recipientPhone || "Not detected"}\n` +
           `Recipient number match: ${analysis?.recipientMatches ? "MATCH" : "NOT CONFIRMED"}\n` +
-          `Receipt indicators: ${analysis?.looksLikeReceipt ? analysis.keywords.join(", ") : "Unclear"}\n` +
+          `AI assessment: ${analysis?.assessment || "manual_review"}\n` +
+          `AI concerns: ${(analysis?.concerns || []).join("; ") || "None reported"}\n` +
           `Duplicate reference: ${duplicateRef ? "YES - CHECK BEFORE APPROVAL" : "Not found in activation log"}\n` +
-          `Verification mode: ${analysis?.looksLikeReceipt && analysis?.amount && analysis?.refNo ? "OCR SCREENING ONLY - ADMIN MUST CONFIRM RECEIPT IN PAYMENT ACCOUNT" : "MANUAL REVIEW REQUIRED - OCR DID NOT VERIFY PAYMENT"}\n` +
-          `${analysisError ? `OCR error: ${analysisError}\n` : ""}` +
-          `OCR text: ${(analysis?.ocrText || "No text extracted").slice(0, 900)}\n\n` +
+          `Verification mode: ${analysis?.looksLikeReceipt && analysis?.amount && analysis?.refNo ? "AI SCREENING ONLY - ADMIN MUST CONFIRM RECEIPT IN PAYMENT ACCOUNT" : "MANUAL REVIEW REQUIRED - AI ANALYSIS UNCLEAR OR INCOMPLETE"}\n` +
+          `${analysisError ? `AI analysis error: ${analysisError}\n` : ""}` +
+          `AI-visible text summary: ${(analysis?.ocrText || "No readable text extracted").slice(0, 900)}\n\n` +
           `Confirm the actual GCash transaction in your account before approving.`;
         try {
           try {
@@ -898,7 +894,7 @@ module.exports = async (req, res) => {
             );
           }
           if (details.length > 1000) {
-            await sendMessage(ADMIN_CHAT_ID, `Additional OCR details:\n${details.slice(1000, 3500)}`);
+            await sendMessage(ADMIN_CHAT_ID, `Additional AI analysis details:\n${details.slice(1000, 3500)}`);
           }
         } catch (adminErr) {
           console.error("Could not notify configured admin chat:", adminErr);

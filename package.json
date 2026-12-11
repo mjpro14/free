@@ -2,12 +2,10 @@
   "name": "gbp-eraser-telegram",
   "version": "2.0.0",
   "private": true,
-  "description": "GB Passcode Eraser Telegram bot with OCR payment screenshot analysis and admin-confirmed license delivery",
+  "description": "GB Passcode Eraser Telegram bot with OpenAI Vision payment screenshot screening and admin-confirmed license delivery",
   "main": "api/webhook.js",
   "scripts": {
     "start": "node api/webhook.js"
   },
-  "dependencies": {
-    "tesseract.js": "^5.1.1"
-  }
+  "dependencies": {}
 }
