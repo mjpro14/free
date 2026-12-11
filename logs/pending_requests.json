@@ -1,9 +1,9 @@
 {
   "8107143575": {
-    "step": "awaiting_ref_no",
+    "step": "awaiting_admin_approval",
     "deviceId": "TESTLANGYO",
     "userLabel": "@Dontyouthere (Unknown) | ID: 8107143575",
-    "refNo": null,
+    "refNo": "1435355543",
     "photoFileId": null
   }
 }
