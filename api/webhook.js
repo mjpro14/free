@@ -10,7 +10,9 @@ function fetchWithTimeout(url, options = {}, timeoutMs = EXTERNAL_TIMEOUT_MS) {
 }
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
-const GEMINI_VISION_MODEL = (process.env.GEMINI_VISION_MODEL || "gemini-2.5-flash").trim();
+const GEMINI_VISION_MODEL = (process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite").trim();
+
+//const GEMINI_VISION_MODEL = (process.env.GEMINI_VISION_MODEL || "gemini-2.5-flash").trim();
 
 const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
