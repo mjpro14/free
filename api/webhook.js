@@ -270,20 +270,69 @@ async function isReferenceAlreadyUsed(refNo, ignoreChatId = null) {
   return false;
 }
 
+function normalizePhone(value) {
+  const digits = String(value || "").replace(/\D/g, "");
+  if (digits.startsWith("63") && digits.length === 12) return `0${digits.slice(2)}`;
+  return digits;
+}
+
+function extractReference(text) {
+  const lines = String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/(?:reference\s*(?:no\.?|number)?|ref\s*(?:no\.?|number)?|transaction\s*(?:id|no\.?|number))/i.test(line)) {
+      // First try the same line (GCash often prints "Ref No. 9048 266 705614").
+      let value = line.replace(/^.*?(?:reference\s*(?:no\.?|number)?|ref\s*(?:no\.?|number)?|transaction\s*(?:id|no\.?|number))\s*[:#-]?\s*/i, "");
+      value = value.replace(/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b.*$/i, "");
+      let candidate = value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if (/^[A-Z0-9]{6,30}$/.test(candidate)) return candidate;
+
+      // MariBank OCR may place all row labels first and values in a later column.
+      // Search a bounded section after the reference label for the first standalone 6+ digit ID.
+      const labelIndex = text.toLowerCase().indexOf(line.toLowerCase());
+      const followingText = text.slice(labelIndex + line.length, labelIndex + line.length + 240);
+      const numericRef = followingText.match(/\b\d{6,10}\b/);
+      if (numericRef) return numericRef[0];
+      const nextLine = lines[i + 1] || "";
+      candidate = nextLine.toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if (/^[A-Z0-9]{6,30}$/.test(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 function extractPaymentFields(ocrText) {
   const text = String(ocrText || "");
-  const amountMatch = text.match(/(?:PHP|₱|\bP\s*)\s*([0-9][0-9,]*\.\d{2})/i) ||
-    text.match(/\b(40\.00)\b/);
-  const refMatch = text.match(/(?:reference\s*(?:no\.?|number)?|ref\s*(?:no\.?|number)?|transaction\s*(?:id|no\.?|number))\s*[:#-]?\s*([A-Z0-9-]{6,30})/i);
-  const dateMatch = text.match(/\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?)/i);
-  const keywords = ["gcash", "payment", "sent", "success", "successful", "completed", "transaction", "reference"]
-    .filter((word) => text.toLowerCase().includes(word));
+  const amountCandidates = [
+    ...text.matchAll(/(?:PHP|₱|\bP\s*)\s*([0-9][0-9,]*\.\d{2})/gi),
+    ...text.matchAll(/\b([0-9][0-9,]*\.\d{2})\b/g),
+  ];
+  const amounts = [...new Set(amountCandidates.map((m) => m[1].replace(/,/g, "")))];
+  const refNo = extractReference(text);
+  const dateMatch = text.match(/\b(?:\d{1,2}\s+[A-Z]{3,9}\s+\d{4}|[A-Z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?:[, ]+\d{1,2}:\d{2}(?:\s*[AP]M)?)?/i);
+  const lower = text.toLowerCase();
+  const providers = ["gcash", "mariBank", "instapay", "maya", "bpi", "bdo", "unionbank"];
+  const provider = providers.find((name) => lower.includes(name.toLowerCase())) || null;
+  const phoneMatches = text.match(/(?:\+?63|0)\s*\d[\d\s-]{8,12}\d/g) || [];
+  const phones = [...new Set(phoneMatches.map(normalizePhone).filter((v) => /^09\d{9}$/.test(v)))];
+  const keywords = ["gcash", "maribank", "payment", "sent", "success", "successful", "completed", "transaction", "reference", "transfer amount", "total amount", "instapay", "receipt"]
+    .filter((word) => lower.includes(word));
+  const receiverMatch = text.match(/(?:to|recipient|receiver)[\s\S]{0,100}/i);
+  const recipientContext = receiverMatch ? receiverMatch[0] : "";
+  const recipientPhone = phones.find((phone) => normalizePhone(recipientContext).includes(phone)) || phones[phones.length - 1] || null;
+  const isMariBank = /maribank/i.test(text);
+  const isGcash = /gcash/i.test(text);
   return {
-    amount: amountMatch ? amountMatch[1].replace(/,/g, "") : null,
-    refNo: refMatch ? refMatch[1].toUpperCase() : null,
-    date: dateMatch ? dateMatch[1] : null,
+    amount: amounts.find((amount) => Number(amount) === Number(PAYMENT_AMOUNT)) || amounts[0] || null,
+    amounts,
+    refNo,
+    date: dateMatch ? dateMatch[0].trim() : null,
+    provider,
+    recipientPhone,
+    recipientMatches: recipientPhone === normalizePhone(GCASH_NUMBER),
+    receiptType: isMariBank ? "MariBank / InstaPay" : isGcash ? "GCash" : provider || "Unknown",
     keywords,
-    looksLikeReceipt: keywords.length >= 2,
+    looksLikeReceipt: Boolean(refNo && amounts.length && (provider || keywords.length >= 2)),
   };
 }
 
@@ -736,6 +785,8 @@ module.exports = async (req, res) => {
         `Thank you. Your payment screenshot has been analyzed and submitted for verification.\n\n` +
         `OCR amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
         `Reference: ${refLabel}\n` +
+        `Receipt type: ${analysis?.receiptType || "Unknown"}\n` +
+        `Recipient number match: ${analysis?.recipientMatches ? "MATCH" : "Not confirmed"}\n` +
         `Receipt indicators: ${analysis?.looksLikeReceipt ? "Found" : "Unclear"}\n` +
         `${duplicateRef ? "⚠️ This reference appears in a previous activation record.\n" : ""}` +
         `\nPlease wait for confirmation. A screenshot alone does not confirm that payment was received.`
@@ -749,6 +800,9 @@ module.exports = async (req, res) => {
           `OCR amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
           `Expected amount: ₱${PAYMENT_AMOUNT}\nReference: ${refLabel}\n` +
           `Transaction date: ${analysis?.date || "Not detected"}\n` +
+          `Receipt type: ${analysis?.receiptType || "Unknown"}\n` +
+          `Recipient number: ${analysis?.recipientPhone || "Not detected"}\n` +
+          `Recipient number match: ${analysis?.recipientMatches ? "MATCH" : "NOT CONFIRMED"}\n` +
           `Receipt indicators: ${analysis?.looksLikeReceipt ? analysis.keywords.join(", ") : "Unclear"}\n` +
           `Duplicate reference: ${duplicateRef ? "YES - CHECK BEFORE APPROVAL" : "Not found in activation log"}\n` +
           `${analysisError ? `OCR error: ${analysisError}\n` : ""}` +

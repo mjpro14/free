@@ -3,7 +3,8 @@
 ## What's new
 
 - Uses Tesseract.js OCR to read English text from Telegram payment screenshots.
-- Attempts to extract the payment amount, reference number, date, and receipt-related words.
+- Recognizes common GCash and MariBank/InstaPay receipt layouts, and attempts to extract amount, reference number, date, provider, and recipient mobile number.
+- Checks whether the extracted recipient number matches the configured payment number.
 - Checks references against the existing activation log and other pending requests.
 - Sends the screenshot and OCR findings to the administrator with the existing Approve/Reject buttons.
 - Keeps the existing license-generation flow, Telegram commands, chat relay, and GitHub logging.
@@ -51,6 +52,10 @@ npm start
 `npm start` is provided for local testing; the deployed Vercel endpoint is the serverless handler at `api/webhook.js`.
 
 ## OCR behavior
+
+- Supported sample layouts: GCash transfer receipt and MariBank transaction receipt sent to GCash via InstaPay.
+- Reference extraction handles references printed with spaces (for example, grouped digits) and MariBank layouts where OCR reads table labels separately from their values.
+- Recipient-number matching is only an OCR heuristic and must be checked against the original screenshot/transaction record.
 
 - OCR language: English (`eng`).
 - Maximum downloaded screenshot size for OCR: 8 MB.
