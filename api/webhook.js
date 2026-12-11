@@ -10,6 +10,7 @@ const GITHUB_OWNER = (process.env.GITHUB_OWNER || "mjpro14").trim();
 const GITHUB_REPO = (process.env.GITHUB_REPO || "").trim();
 const GITHUB_LOG_PATH = (process.env.GITHUB_LOG_PATH || "logs/activated_devices.txt").trim();
 const GITHUB_USERS_PATH = (process.env.GITHUB_USERS_PATH || "logs/users.txt").trim();
+const GITHUB_PENDING_PATH = (process.env.GITHUB_PENDING_PATH || "logs/pending_requests.json").trim();
 const GITHUB_BRANCH = (process.env.GITHUB_BRANCH || "main").trim();
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -187,6 +188,45 @@ async function writeGithubFile(filePath, newContent, sha, commitMessage) {
   }
 }
 
+// Persist activation state because Vercel serverless instances do not share memory.
+async function loadPendingRequests() {
+  if (!hasGithubConfig()) return;
+  try {
+    const file = await fetchGithubFile(GITHUB_PENDING_PATH);
+    if (file.missing || !file.content.trim()) return;
+    const saved = JSON.parse(file.content);
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+      for (const [chatId, request] of Object.entries(saved)) {
+        if (request && typeof request === "object") pendingRequests.set(String(chatId), request);
+      }
+    }
+  } catch (err) {
+    console.error("Could not load persistent pending requests:", err);
+  }
+}
+
+async function savePendingRequests() {
+  if (!hasGithubConfig()) return;
+  const file = await fetchGithubFile(GITHUB_PENDING_PATH);
+  const snapshot = Object.fromEntries(pendingRequests.entries());
+  await writeGithubFile(
+    GITHUB_PENDING_PATH,
+    JSON.stringify(snapshot, null, 2) + "\n",
+    file.sha,
+    "Update pending activation requests"
+  );
+}
+
+async function setPendingRequest(chatId, request) {
+  pendingRequests.set(String(chatId), request);
+  await savePendingRequests();
+}
+
+async function deletePendingRequest(chatId) {
+  pendingRequests.delete(String(chatId));
+  await savePendingRequests();
+}
+
 // I-save ang bagong user Chat ID + info sa GitHub para sa Send All (/broadcast)
 async function registerUserChatId(chatId, fromObj = null) {
   const idStr = String(chatId);
@@ -362,12 +402,11 @@ async function telegramRequest(method, payload) {
     body: JSON.stringify(payload),
   });
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Telegram ${method} error (${res.status}): ${errText}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(`Telegram ${method} error (${res.status}): ${data.description || JSON.stringify(data)}`);
   }
-
-  return res.json();
+  return data;
 }
 
 async function sendMessage(chatId, text, replyMarkup = null) {
@@ -504,7 +543,7 @@ async function handleApproval(adminChatId, targetChatId, targetDeviceId, explici
   }
 
   await deliverActivationCode(targetChatId, cleanDeviceId, refNo);
-  pendingRequests.delete(String(targetChatId));
+  await deletePendingRequest(String(targetChatId));
 
   await sendMessage(
     adminChatId,
@@ -518,7 +557,7 @@ async function handleRejection(adminChatId, targetChatId, targetDeviceId) {
   const userKey = String(targetChatId);
   const existingReq = pendingRequests.get(userKey);
   const userLabel = existingReq?.userLabel || `ID: ${userKey}`;
-  pendingRequests.delete(userKey);
+  await deletePendingRequest(userKey);
 
   // Mag-generate ng chat token para pwedeng mag-usap user at admin
   const session = openUserChatSession(userKey, userLabel, cleanDeviceId);
@@ -548,6 +587,7 @@ module.exports = async (req, res) => {
 
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+    await loadPendingRequests();
 
     // 1. Handle Inline Button Clicks (Approve / Reject / Open Chat / Close Chat)
     if (body?.callback_query) {
@@ -778,7 +818,7 @@ module.exports = async (req, res) => {
       currentState.photoFileId = highestResPhoto.file_id;
       currentState.paymentAnalysis = analysis;
       currentState.duplicateRef = duplicateRef;
-      pendingRequests.set(chatKey, currentState);
+      await setPendingRequest(chatKey, currentState);
 
       await sendMessage(
         chatId,
@@ -808,10 +848,26 @@ module.exports = async (req, res) => {
           `${analysisError ? `OCR error: ${analysisError}\n` : ""}` +
           `OCR text: ${(analysis?.ocrText || "No text extracted").slice(0, 900)}\n\n` +
           `Confirm the actual GCash transaction in your account before approving.`;
-        await sendPhoto(ADMIN_CHAT_ID, highestResPhoto.file_id, details.slice(0, 1000), keyboard);
-        if (details.length > 1000) {
-          await sendMessage(ADMIN_CHAT_ID, `Additional OCR details:
-${details.slice(1000, 3500)}`);
+        try {
+          try {
+            await sendPhoto(ADMIN_CHAT_ID, highestResPhoto.file_id, details.slice(0, 1000), keyboard);
+          } catch (photoErr) {
+            console.error("Admin payment photo notification failed:", photoErr);
+            await sendMessage(
+              ADMIN_CHAT_ID,
+              `⚠️ PHOTO DELIVERY FAILED; TEXT REPORT FOLLOWS\n\n${details.slice(0, 3500)}`,
+              keyboard
+            );
+          }
+          if (details.length > 1000) {
+            await sendMessage(ADMIN_CHAT_ID, `Additional OCR details:\n${details.slice(1000, 3500)}`);
+          }
+        } catch (adminErr) {
+          console.error("Could not notify configured admin chat:", adminErr);
+          await sendMessage(
+            chatId,
+            `Your screenshot was analyzed, but the bot could not notify the admin. Please contact support. Admin notification error: ${String(adminErr.message || adminErr).slice(0, 250)}`
+          );
         }
       }
       return res.status(200).send("OK");
@@ -855,7 +911,7 @@ ${details.slice(1000, 3500)}`);
     if (!text) return res.status(200).send("OK");
 
     if (/^\/start(\s|$)/i.test(text)) {
-      pendingRequests.delete(chatKey);
+      await deletePendingRequest(chatKey);
       await sendMessage(
         chatId,
         `Good day. Welcome to the GB Eraser License Activation Service.\n\nDownload App:\n${APP_DOWNLOAD_URL}\n\nPlease send /generate to initiate activation code generation, /openchat to message support directly, or /help to view available commands.`
@@ -882,8 +938,14 @@ ${details.slice(1000, 3500)}`);
     } else if (/^\/help(\s|$)/i.test(text)) {
       await sendMessage(
         chatId,
-        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/openchat - Open a direct chat session with admin\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/endchat - Close active chat token (Admin only)\n/debugenv - Check GitHub env status (Admin only)\n/help - Display this command list"
+        "Available Commands:\n/start - Display the welcome message and app link\n/generate - Initiate activation code generation\n/openchat - Open a direct chat session with admin\n/log - View activated devices (Admin only)\n/msg - Send message to one user (Admin only)\n/broadcast - Send message to all users (Admin only)\n/endchat - Close active chat token (Admin only)\n/debugenv - Check GitHub env status (Admin only)\n/testadmin - Test admin bot configuration (Admin only)\n/help - Display this command list"
       );
+    } else if (/^\/testadmin(\s|$)/i.test(text)) {
+      if (chatKey !== String(ADMIN_CHAT_ID)) {
+        await sendMessage(chatId, "This command is restricted to administrators only.");
+      } else {
+        await sendMessage(chatId, `✅ Admin bot test successful.\nConfigured ADMIN_CHAT_ID: ${ADMIN_CHAT_ID}\nGitHub persistence: ${hasGithubConfig() ? "CONFIGURED" : "NOT CONFIGURED"}\nPending request file: ${GITHUB_PENDING_PATH}`);
+      }
     } else if (/^\/debugenv(\s|$)/i.test(text)) {
       if (chatKey !== String(ADMIN_CHAT_ID)) {
         await sendMessage(
@@ -905,7 +967,7 @@ ${details.slice(1000, 3500)}`);
       }
     } else if (/^\/generate(\s|$)/i.test(text)) {
       closeChatToken(chatKey, "restarted_generate");
-      pendingRequests.set(chatKey, {
+      await setPendingRequest(chatKey, {
         step: "awaiting_device_id",
         deviceId: null,
         userLabel,
@@ -1072,7 +1134,7 @@ ${details.slice(1000, 3500)}`);
           currentState.step = "awaiting_admin_approval";
           currentState.refNo = refNo;
           currentState.userLabel = userLabel;
-          pendingRequests.set(chatKey, currentState);
+          await setPendingRequest(chatKey, currentState);
 
           await sendMessage(
             chatId,
@@ -1097,7 +1159,7 @@ ${details.slice(1000, 3500)}`);
             "The Device ID provided is invalid. Please ensure it contains 4 to 80 alphanumeric characters or hyphens, then try again."
           );
         } else {
-          pendingRequests.set(chatKey, {
+          await setPendingRequest(chatKey, {
             step: "awaiting_ref_no",
             deviceId,
             userLabel,
