@@ -1,6 +1,16 @@
 const crypto = require("crypto");
 const Tesseract = require("tesseract.js");
 
+// Keep external services from holding a Vercel invocation open indefinitely.
+const EXTERNAL_TIMEOUT_MS = 10000;
+const OCR_TIMEOUT_MS = 18000;
+
+function fetchWithTimeout(url, options = {}, timeoutMs = EXTERNAL_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
 const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
 const ADMIN_CHAT_ID = (process.env.ADMIN_CHAT_ID || "8107143575").trim();
@@ -125,7 +135,7 @@ async function fetchGithubFile(filePath) {
     GITHUB_BRANCH
   )}`;
 
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     headers: {
       Authorization: `Bearer ${GITHUB_TOKEN}`,
       Accept: "application/vnd.github+json",
@@ -171,7 +181,7 @@ async function writeGithubFile(filePath, newContent, sha, commitMessage) {
     body.sha = sha;
   }
 
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: "PUT",
     headers: {
       Authorization: `Bearer ${GITHUB_TOKEN}`,
@@ -380,23 +390,50 @@ async function analyzeTelegramPhoto(fileId) {
   const fileInfo = await telegramRequest("getFile", { file_id: fileId });
   const filePath = fileInfo?.result?.file_path;
   if (!filePath) throw new Error("Telegram did not return a photo file path.");
-  const imageResponse = await fetch(`https://api.telegram.org/file/bot${TELEGRAM_TOKEN}/${filePath}`);
+
+  const imageResponse = await fetchWithTimeout(
+    `https://api.telegram.org/file/bot${TELEGRAM_TOKEN}/${filePath}`,
+    {},
+    EXTERNAL_TIMEOUT_MS
+  );
   if (!imageResponse.ok) throw new Error(`Could not download Telegram photo (${imageResponse.status}).`);
   const imageBuffer = Buffer.from(await imageResponse.arrayBuffer());
+  if (!imageBuffer.length) throw new Error("Downloaded screenshot is empty.");
   if (imageBuffer.length > 8 * 1024 * 1024) throw new Error("Screenshot is larger than the 8 MB analysis limit.");
 
-  const worker = await Tesseract.createWorker("eng");
+  let worker = null;
+  let timeout;
+  let timedOut = false;
   try {
-    const result = await worker.recognize(imageBuffer);
-    const ocrText = String(result?.data?.text || "").trim();
-    return { ...extractPaymentFields(ocrText), ocrText: ocrText.slice(0, 1800) };
+    // OCR is only an aid for the admin. It must never block the payment webhook indefinitely.
+    const ocrTask = (async () => {
+      worker = await Tesseract.createWorker("eng");
+      if (timedOut) {
+        await worker.terminate();
+        worker = null;
+        throw new Error("OCR analysis timed out; admin manual verification is required.");
+      }
+      const result = await worker.recognize(imageBuffer);
+      const ocrText = String(result?.data?.text || "").trim();
+      return { ...extractPaymentFields(ocrText), ocrText: ocrText.slice(0, 1800) };
+    })();
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => {
+        timedOut = true;
+        reject(new Error("OCR analysis timed out; admin manual verification is required."));
+      }, OCR_TIMEOUT_MS);
+    });
+    return await Promise.race([ocrTask, deadline]);
   } finally {
-    await worker.terminate();
+    if (timeout) clearTimeout(timeout);
+    if (worker) {
+      try { await worker.terminate(); } catch (err) { console.error("OCR worker cleanup failed:", err.message); }
+    }
   }
 }
 
 async function telegramRequest(method, payload) {
-  const res = await fetch(`${TELEGRAM_API}/${method}`, {
+  const res = await fetchWithTimeout(`${TELEGRAM_API}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -829,7 +866,7 @@ module.exports = async (req, res) => {
         `Recipient number match: ${analysis?.recipientMatches ? "MATCH" : "Not confirmed"}\n` +
         `Receipt indicators: ${analysis?.looksLikeReceipt ? "Found" : "Unclear"}\n` +
         `${duplicateRef ? "⚠️ This reference appears in a previous activation record.\n" : ""}` +
-        `\nPlease wait for confirmation. A screenshot alone does not confirm that payment was received.`
+        `\n${analysis?.looksLikeReceipt && analysis?.amount && analysis?.refNo ? "OCR screening completed; admin will still verify the actual transaction." : "Automatic screenshot analysis could not fully verify the receipt. Your screenshot has been sent for MANUAL admin verification."}\nPlease wait for confirmation. A screenshot alone does not confirm that payment was received.`
       );
 
       if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
@@ -845,6 +882,7 @@ module.exports = async (req, res) => {
           `Recipient number match: ${analysis?.recipientMatches ? "MATCH" : "NOT CONFIRMED"}\n` +
           `Receipt indicators: ${analysis?.looksLikeReceipt ? analysis.keywords.join(", ") : "Unclear"}\n` +
           `Duplicate reference: ${duplicateRef ? "YES - CHECK BEFORE APPROVAL" : "Not found in activation log"}\n` +
+          `Verification mode: ${analysis?.looksLikeReceipt && analysis?.amount && analysis?.refNo ? "OCR SCREENING ONLY - ADMIN MUST CONFIRM RECEIPT IN PAYMENT ACCOUNT" : "MANUAL REVIEW REQUIRED - OCR DID NOT VERIFY PAYMENT"}\n` +
           `${analysisError ? `OCR error: ${analysisError}\n` : ""}` +
           `OCR text: ${(analysis?.ocrText || "No text extracted").slice(0, 900)}\n\n` +
           `Confirm the actual GCash transaction in your account before approving.`;
