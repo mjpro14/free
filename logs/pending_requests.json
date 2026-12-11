@@ -1,9 +1,11 @@
 {
   "8107143575": {
-    "step": "awaiting_ref_no",
+    "step": "awaiting_admin_approval",
     "deviceId": "1234567896",
     "userLabel": "@Dontyouthere (Unknown) | ID: 8107143575",
-    "refNo": null,
-    "photoFileId": null
+    "refNo": "SCREENSHOT",
+    "photoFileId": "AgACAgUAAxkBAAIEgWsbvXL1Q6XahVl9lfMRpVg5zkLKAALSEmsb8m3YVAE9RKkGLCZRAQADAgADeQADPQQ",
+    "paymentAnalysis": null,
+    "duplicateRef": false
   }
 }
