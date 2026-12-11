@@ -1,7 +1,7 @@
 {
   "8107143575": {
-    "step": "awaiting_device_id",
-    "deviceId": null,
+    "step": "awaiting_ref_no",
+    "deviceId": "FORTESTING",
     "userLabel": "@Dontyouthere (Unknown) | ID: 8107143575",
     "refNo": null,
     "photoFileId": null
