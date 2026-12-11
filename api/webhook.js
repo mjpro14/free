@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const Tesseract = require("tesseract.js");
 
 const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
@@ -12,7 +13,7 @@ const GITHUB_USERS_PATH = (process.env.GITHUB_USERS_PATH || "logs/users.txt").tr
 const GITHUB_BRANCH = (process.env.GITHUB_BRANCH || "main").trim();
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const LICENSE_SECRET = "GBP-Eraser-2026-LicSalt##9f83ka";
+const LICENSE_SECRET = (process.env.LICENSE_SECRET || "GBP-Eraser-2026-LicSalt##9f83ka").trim(); // Keep legacy value for existing license compatibility; rotate only with a matching app update.
 const GCASH_NUMBER = "09270613269";
 const GCASH_NAME = "MA*K JO*N M.";
 const PAYMENT_AMOUNT = "40.00";
@@ -251,6 +252,60 @@ async function appendDeviceToGithubTxt(deviceId, activationCode, refNo = "N/A") 
   );
 }
 
+// Check previously activated references before allowing another approval.
+async function isReferenceAlreadyUsed(refNo, ignoreChatId = null) {
+  const normalized = String(refNo || "").replace(/\s+/g, "").toUpperCase();
+  if (!normalized || ["N/A", "SCREENSHOT", "UNKNOWN"].includes(normalized)) return false;
+  const file = await fetchGithubFile(GITHUB_LOG_PATH);
+  if (file.missing) return false;
+  const loggedDuplicate = file.content.split(/\r?\n/).some((line) => {
+    const match = line.match(/\|\s*Ref:\s*([^|\s]+)/i);
+    return match && match[1].replace(/\s+/g, "").toUpperCase() === normalized;
+  });
+  if (loggedDuplicate) return true;
+  for (const [chatId, request] of pendingRequests.entries()) {
+    if (ignoreChatId !== null && String(chatId) === String(ignoreChatId)) continue;
+    if (String(request.refNo || "").replace(/\s+/g, "").toUpperCase() === normalized) return true;
+  }
+  return false;
+}
+
+function extractPaymentFields(ocrText) {
+  const text = String(ocrText || "");
+  const amountMatch = text.match(/(?:PHP|₱|\bP\s*)\s*([0-9][0-9,]*\.\d{2})/i) ||
+    text.match(/\b(40\.00)\b/);
+  const refMatch = text.match(/(?:reference\s*(?:no\.?|number)?|ref\s*(?:no\.?|number)?|transaction\s*(?:id|no\.?|number))\s*[:#-]?\s*([A-Z0-9-]{6,30})/i);
+  const dateMatch = text.match(/\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}(?:\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)?)/i);
+  const keywords = ["gcash", "payment", "sent", "success", "successful", "completed", "transaction", "reference"]
+    .filter((word) => text.toLowerCase().includes(word));
+  return {
+    amount: amountMatch ? amountMatch[1].replace(/,/g, "") : null,
+    refNo: refMatch ? refMatch[1].toUpperCase() : null,
+    date: dateMatch ? dateMatch[1] : null,
+    keywords,
+    looksLikeReceipt: keywords.length >= 2,
+  };
+}
+
+async function analyzeTelegramPhoto(fileId) {
+  const fileInfo = await telegramRequest("getFile", { file_id: fileId });
+  const filePath = fileInfo?.result?.file_path;
+  if (!filePath) throw new Error("Telegram did not return a photo file path.");
+  const imageResponse = await fetch(`https://api.telegram.org/file/bot${TELEGRAM_TOKEN}/${filePath}`);
+  if (!imageResponse.ok) throw new Error(`Could not download Telegram photo (${imageResponse.status}).`);
+  const imageBuffer = Buffer.from(await imageResponse.arrayBuffer());
+  if (imageBuffer.length > 8 * 1024 * 1024) throw new Error("Screenshot is larger than the 8 MB analysis limit.");
+
+  const worker = await Tesseract.createWorker("eng");
+  try {
+    const result = await worker.recognize(imageBuffer);
+    const ocrText = String(result?.data?.text || "").trim();
+    return { ...extractPaymentFields(ocrText), ocrText: ocrText.slice(0, 1800) };
+  } finally {
+    await worker.terminate();
+  }
+}
+
 async function telegramRequest(method, payload) {
   const res = await fetch(`${TELEGRAM_API}/${method}`, {
     method: "POST",
@@ -394,6 +449,11 @@ async function handleApproval(adminChatId, targetChatId, targetDeviceId, explici
       ? existingReq.refNo
       : "N/A");
 
+  if (await isReferenceAlreadyUsed(refNo, targetChatId)) {
+    await sendMessage(adminChatId, `⚠️ Approval blocked: reference ${refNo} is already present in the activation log. Please verify the transaction manually.`);
+    return false;
+  }
+
   await deliverActivationCode(targetChatId, cleanDeviceId, refNo);
   pendingRequests.delete(String(targetChatId));
 
@@ -401,6 +461,7 @@ async function handleApproval(adminChatId, targetChatId, targetDeviceId, explici
     adminChatId,
     `✅ Approved and sent activation code for Device ID: ${cleanDeviceId} (Ref: ${refNo}) to User: ${userLabel}.`
   );
+  return true;
 }
 
 async function handleRejection(adminChatId, targetChatId, targetDeviceId) {
@@ -536,12 +597,12 @@ module.exports = async (req, res) => {
 
       if (action === "approve") {
         await answerCallbackQuery(cqId, "Approving...");
-        await handleApproval(fromChatId, targetChatId, targetDeviceId);
+        const approved = await handleApproval(fromChatId, targetChatId, targetDeviceId);
         if (messageId) {
           await clearMessageButtons(
             fromChatId,
             messageId,
-            `Status: APPROVED (${targetDeviceId})`
+            approved ? `Status: APPROVED (${targetDeviceId})` : `Status: BLOCKED - duplicate reference (${targetDeviceId})`
           );
         }
       } else if (action === "reject") {
@@ -640,33 +701,65 @@ module.exports = async (req, res) => {
       currentState.userLabel = userLabel;
     }
 
-    // Kapag nag-upload ng photo ang user habang naghihintay ng payment reference/screenshot
+    // Analyze uploaded payment screenshot with local Tesseract OCR.
+    // OCR is only a screening aid; it cannot prove that funds reached the recipient.
     if (currentState?.step === "awaiting_ref_no" && highestResPhoto) {
-      const refLabel = caption
-        ? caption.replace(/\s+/g, "").toUpperCase()
-        : "SCREENSHOT";
+      let analysis = null;
+      let analysisError = null;
+      try {
+        analysis = await analyzeTelegramPhoto(highestResPhoto.file_id);
+      } catch (err) {
+        analysisError = err.message || "OCR analysis failed";
+        console.error("Payment screenshot OCR error:", err);
+      }
+
+      const captionRef = caption.replace(/\s+/g, "").toUpperCase();
+      const refLabel = analysis?.refNo ||
+        (/^[A-Z0-9-]{6,30}$/.test(captionRef) ? captionRef : "SCREENSHOT");
+      let duplicateRef = false;
+      try {
+        duplicateRef = await isReferenceAlreadyUsed(refLabel);
+      } catch (err) {
+        console.error("Reference duplicate check failed:", err);
+      }
 
       currentState.step = "awaiting_admin_approval";
       currentState.refNo = refLabel;
       currentState.userLabel = userLabel;
       currentState.photoFileId = highestResPhoto.file_id;
+      currentState.paymentAnalysis = analysis;
+      currentState.duplicateRef = duplicateRef;
       pendingRequests.set(chatKey, currentState);
 
       await sendMessage(
         chatId,
-        `Thank you. Your GCash payment screenshot for Device ID ${currentState.deviceId} has been submitted for verification.\n\nPlease wait while the administrator confirms your ₱${PAYMENT_AMOUNT} GCash payment.`
+        `Thank you. Your payment screenshot has been analyzed and submitted for verification.\n\n` +
+        `OCR amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
+        `Reference: ${refLabel}\n` +
+        `Receipt indicators: ${analysis?.looksLikeReceipt ? "Found" : "Unclear"}\n` +
+        `${duplicateRef ? "⚠️ This reference appears in a previous activation record.\n" : ""}` +
+        `\nPlease wait for confirmation. A screenshot alone does not confirm that payment was received.`
       );
 
       if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
         const keyboard = buildApprovalKeyboard(chatId, currentState.deviceId);
-        await sendPhoto(
-          ADMIN_CHAT_ID,
-          highestResPhoto.file_id,
-          `GCash Payment Screenshot Submitted:\nUser: ${userLabel}\nDevice ID: ${currentState.deviceId}\nNote/Ref: ${refLabel}\nAmount: ₱${PAYMENT_AMOUNT}\nGCash: ${GCASH_NUMBER}`,
-          keyboard
-        );
+        const details =
+          `PAYMENT SCREENSHOT ANALYSIS (OCR - NOT PAYMENT CONFIRMATION)\n` +
+          `User: ${userLabel}\nDevice ID: ${currentState.deviceId}\n` +
+          `OCR amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
+          `Expected amount: ₱${PAYMENT_AMOUNT}\nReference: ${refLabel}\n` +
+          `Transaction date: ${analysis?.date || "Not detected"}\n` +
+          `Receipt indicators: ${analysis?.looksLikeReceipt ? analysis.keywords.join(", ") : "Unclear"}\n` +
+          `Duplicate reference: ${duplicateRef ? "YES - CHECK BEFORE APPROVAL" : "Not found in activation log"}\n` +
+          `${analysisError ? `OCR error: ${analysisError}\n` : ""}` +
+          `OCR text: ${(analysis?.ocrText || "No text extracted").slice(0, 900)}\n\n` +
+          `Confirm the actual GCash transaction in your account before approving.`;
+        await sendPhoto(ADMIN_CHAT_ID, highestResPhoto.file_id, details.slice(0, 1000), keyboard);
+        if (details.length > 1000) {
+          await sendMessage(ADMIN_CHAT_ID, `Additional OCR details:
+${details.slice(1000, 3500)}`);
+        }
       }
-
       return res.status(200).send("OK");
     }
 
@@ -918,6 +1011,10 @@ module.exports = async (req, res) => {
             "The GCash Reference Number provided appears invalid. Please enter a valid reference number (6 to 30 alphanumeric characters) or upload a screenshot of your GCash receipt."
           );
         } else {
+          if (await isReferenceAlreadyUsed(refNo)) {
+            await sendMessage(chatId, `⚠️ Reference number ${refNo} is already in a previous activation record. Please contact support for manual checking.`);
+            return res.status(200).send("OK");
+          }
           currentState.step = "awaiting_admin_approval";
           currentState.refNo = refNo;
           currentState.userLabel = userLabel;
