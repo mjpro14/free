@@ -1,7 +1,7 @@
 const crypto = require("crypto");
 // Keep external services from holding a Vercel invocation open indefinitely.
 const EXTERNAL_TIMEOUT_MS = 10000;
-const OPENAI_VISION_TIMEOUT_MS = 15000;
+const GEMINI_VISION_TIMEOUT_MS = 15000;
 
 function fetchWithTimeout(url, options = {}, timeoutMs = EXTERNAL_TIMEOUT_MS) {
   const controller = new AbortController();
@@ -9,8 +9,8 @@ function fetchWithTimeout(url, options = {}, timeoutMs = EXTERNAL_TIMEOUT_MS) {
   return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
-const OPENAI_API_KEY = (process.env.OPENAI_API_KEY || "").trim();
-const OPENAI_VISION_MODEL = (process.env.OPENAI_VISION_MODEL || "gpt-5.4-mini").trim();
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
+const GEMINI_VISION_MODEL = (process.env.GEMINI_VISION_MODEL || "gemini-2.5-flash").trim();
 
 const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 const TELEGRAM_API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
@@ -328,8 +328,8 @@ function normalizePhone(value) {
 }
 
 async function analyzeTelegramPhoto(fileId) {
-  if (!OPENAI_API_KEY) {
-    throw new Error("OPENAI_API_KEY is not configured; manual admin verification is required.");
+  if (!GEMINI_API_KEY) {
+    throw new Error("GEMINI_API_KEY is not configured; manual admin verification is required.");
   }
 
   const fileInfo = await telegramRequest("getFile", { file_id: fileId });
@@ -348,7 +348,8 @@ async function analyzeTelegramPhoto(fileId) {
 
   const extension = String(filePath).split(".").pop().toLowerCase();
   const mimeType = extension === "png" ? "image/png" : extension === "webp" ? "image/webp" : "image/jpeg";
-  const imageDataUrl = `data:${mimeType};base64,${imageBuffer.toString("base64")}`;
+  const base64Data = imageBuffer.toString("base64");
+
   const prompt = [
     "Analyze this customer-provided payment screenshot for an administrator. Extract only details visibly present in the image.",
     "Never claim that money was actually received. A screenshot can be edited or fabricated; this analysis is only preliminary screening and an admin must independently check the receiving payment account.",
@@ -357,39 +358,59 @@ async function analyzeTelegramPhoto(fileId) {
     "Do not guess missing values. Use null when a field is not legible or not shown. Do not treat a success label as proof of funds received. If the image is cropped, blurry, suspicious, or not clearly a payment receipt, set assessment to 'unclear' or 'not_a_receipt' and looksLikeReceipt to false."
   ].join(" ");
 
-  const response = await fetchWithTimeout("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: OPENAI_VISION_MODEL,
-      max_completion_tokens: 500,
-      response_format: { type: "json_object" },
-      messages: [{
-        role: "user",
-        content: [
-          { type: "text", text: prompt },
-          { type: "image_url", image_url: { url: imageDataUrl, detail: "high" } },
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    GEMINI_VISION_MODEL
+  )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+  const response = await fetchWithTimeout(
+    endpoint,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              {
+                inline_data: {
+                  mime_type: mimeType,
+                  data: base64Data,
+                },
+              },
+            ],
+          },
         ],
-      }],
-    }),
-  }, OPENAI_VISION_TIMEOUT_MS);
+        generationConfig: {
+          responseMimeType: "application/json",
+          maxOutputTokens: 700,
+        },
+      }),
+    },
+    GEMINI_VISION_TIMEOUT_MS
+  );
 
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message = payload?.error?.message || `OpenAI Vision API returned HTTP ${response.status}`;
-    throw new Error(`OpenAI Vision analysis failed: ${message}`);
+    const message = payload?.error?.message || `Gemini API returned HTTP ${response.status}`;
+    throw new Error(`Gemini Vision analysis failed: ${message}`);
   }
-  const content = payload?.choices?.[0]?.message?.content;
-  if (!content) throw new Error("OpenAI Vision returned an empty analysis.");
+
+  const content =
+    payload?.candidates?.[0]?.content?.parts
+      ?.map((part) => part.text || "")
+      .join("")
+      .trim() || "";
+
+  if (!content) throw new Error("Gemini Vision returned an empty analysis.");
 
   let parsed;
   try {
     parsed = JSON.parse(content);
   } catch {
-    throw new Error("OpenAI Vision returned invalid JSON; manual admin verification is required.");
+    throw new Error("Gemini Vision returned invalid JSON; manual admin verification is required.");
   }
 
   const amountText = parsed.amount == null ? null : String(parsed.amount).replace(/[^0-9.]/g, "");
@@ -406,7 +427,7 @@ async function analyzeTelegramPhoto(fileId) {
   const concerns = Array.isArray(parsed.concerns) ? parsed.concerns.map(String).slice(0, 8) : [];
 
   return {
-    analysisMethod: "OpenAI Vision",
+    analysisMethod: `Gemini Vision (${GEMINI_VISION_MODEL})`,
     readable,
     amount,
     amounts: amount ? [amount] : [],
@@ -426,6 +447,7 @@ async function analyzeTelegramPhoto(fileId) {
     visibleText,
   };
 }
+
 async function telegramRequest(method, payload) {
   const res = await fetchWithTimeout(`${TELEGRAM_API}/${method}`, {
     method: "POST",
@@ -821,7 +843,7 @@ module.exports = async (req, res) => {
       currentState.userLabel = userLabel;
     }
 
-    // Analyze uploaded payment screenshot with OpenAI Vision.
+    // Analyze uploaded payment screenshot with Gemini Vision.
     // AI analysis is only preliminary screening; it cannot prove that funds reached the recipient.
     if (currentState?.step === "awaiting_ref_no" && highestResPhoto) {
       let analysis = null;
@@ -867,7 +889,7 @@ module.exports = async (req, res) => {
       if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
         const keyboard = buildApprovalKeyboard(chatId, currentState.deviceId);
         const details =
-          `PAYMENT SCREENSHOT ANALYSIS (OPENAI VISION - NOT PAYMENT CONFIRMATION)\n` +
+          `PAYMENT SCREENSHOT ANALYSIS (GEMINI VISION - NOT PAYMENT CONFIRMATION)\n` +
           `User: ${userLabel}\nDevice ID: ${currentState.deviceId}\n` +
           `AI-detected amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
           `Expected amount: ₱${PAYMENT_AMOUNT}\nReference: ${refLabel}\n` +
