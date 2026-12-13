@@ -30,7 +30,7 @@ const GCASH_NUMBER = "09270613269";
 const GCASH_NAME = "MA*K JO*N M.";
 const PAYMENT_AMOUNT = "40.00";
 const GCASH_QR_IMAGE_URL = (process.env.GCASH_QR_IMAGE_URL || "").trim();
-const AUTO_APPROVE_MAX_AGE_MINUTES = 10;
+const AUTO_APPROVE_MAX_AGE_MINUTES = 2;
 
 const APP_DOWNLOAD_URL =
   "https://www.mediafire.com/file/f4x94zzu77glkwt/GB-Passcode-Eraser-v2.6.apk/file";
@@ -463,8 +463,16 @@ function evaluateAutoApproval(analysis, duplicateRef) {
     return { eligible: false, reasons, timeInfo: null };
   }
 
+  if (analysis.readable !== true) {
+    reasons.push("Receipt text is not sufficiently readable");
+  }
   if (!analysis.looksLikeReceipt || analysis.assessment !== "clear_receipt") {
     reasons.push(`Receipt assessment is '${analysis.assessment || "unclear"}'`);
+  }
+
+  const paymentStatus = String(analysis.paymentStatus || "").toLowerCase();
+  if (!/(sent|success|successful|completed)/i.test(paymentStatus)) {
+    reasons.push(`Payment status is not clearly successful (${analysis.paymentStatus || "Not detected"})`);
   }
 
   // Check GCash provider
@@ -508,10 +516,19 @@ function evaluateAutoApproval(analysis, duplicateRef) {
 
   // Check AI concerns (e.g., edited/tampered/cropped)
   if (Array.isArray(analysis.concerns) && analysis.concerns.length > 0) {
-    reasons.push(`AI flagged concerns: ${analysis.concerns.join(", ")}`);
+    reasons.push(`AI flagged visual concerns: ${analysis.concerns.join(", ")}`);
+  }
+  if (analysis.visualRisk !== "low") {
+    reasons.push(`Visual risk is ${analysis.visualRisk || "unknown"}; manual review required`);
+  }
+  if (Array.isArray(analysis.missingFields) && analysis.missingFields.length > 0) {
+    reasons.push(`Required fields not clearly readable: ${analysis.missingFields.join(", ")}`);
+  }
+  if (analysis.totalAmountSent == null) {
+    reasons.push("Total Amount Sent was not independently detected");
   }
 
-  // Check date is TODAY (PHT) and within 10 minutes
+  // Check date is TODAY (PHT) and within 2 minutes
   const timeInfo = parseTransactionTimestampPH(analysis.date, analysis.visibleText);
   if (!timeInfo) {
     reasons.push(`Could not parse receipt date/time (${analysis.date || "Not detected"})`);
@@ -557,11 +574,15 @@ async function analyzeTelegramPhoto(fileId) {
   const base64Data = imageBuffer.toString("base64");
 
   const prompt = [
-    "Analyze this customer-provided GCash payment screenshot for an administrator. Extract only details visibly present in the image.",
-    "Never guess missing values. Use null when a field is not legible or not shown.",
+    "You are a cautious payment-proof triage assistant. Inspect this customer-submitted image for visible inconsistencies; do not authenticate payment.",
+    "Extract only text and details that are actually visible. Never infer hidden letters, missing digits, transaction success, or authenticity. Use null for unreadable or absent fields.",
+    "Inspect the whole image and report observable warning signs: inconsistent font shape/weight, baseline or spacing, mismatched text sharpness/compression, pasted or blurred regions, unusual edges/halos, inconsistent background texture, duplicated elements, alignment/layout anomalies, suspicious cropping, overlays, or conflicting values.",
+    "Do not call an image fake solely because it is compressed, resized, cropped, or lacks metadata. Do not claim that metadata proves authenticity. A clean-looking screenshot can still be fabricated.",
+    "Check whether the receipt visibly shows GCash, a completed/sent status, amount, total amount sent, reference number, date/time, recipient name, and recipient phone. Keep amount and totalAmountSent separate; do not copy one into the other.",
     "Return one JSON object with these exact keys:",
-    "readable (boolean), looksLikeReceipt (boolean), receiptType (string or null, e.g. 'GCash Express Send'), paymentStatus (string or null, e.g. 'Sent via GCash'), amount (string or null, digits and decimal only e.g. '40.00'), totalAmountSent (string or null, digits and decimal only e.g. '40.00'), refNo (string or null), date (string or null, exact date and time shown on receipt e.g. 'Dec 11, 2026 7:40 PM'), recipientName (string or null, exact masked or full name shown e.g. 'MA•K JO•N M.'), recipientPhone (string or null, exact phone shown e.g. '+63 927 061 3269'), visibleText (string, concise full text from receipt), concerns (array of strings, list any sign of photo editing, font mismatch, cropping, blurriness, or suspicious layout; empty array [] if clean), assessment (one of 'clear_receipt', 'unclear', 'not_a_receipt').",
-    "If the image is cropped, blurry, edited, suspicious, or not clearly a payment receipt, set assessment to 'unclear' or 'not_a_receipt' and looksLikeReceipt to false."
+    "readable (boolean), looksLikeReceipt (boolean), receiptType (string or null), paymentStatus (string or null), amount (string or null, digits and decimal only), totalAmountSent (string or null, digits and decimal only), refNo (string or null), date (string or null, exact visible date and time), recipientName (string or null, exact visible name), recipientPhone (string or null, exact visible phone), visibleText (string, concise transcription), concerns (array of concise observable warning signs; [] only when no visible warning sign is found), assessment (one of 'clear_receipt', 'unclear', 'not_a_receipt'), visualRisk (one of 'low', 'medium', 'high'), missingFields (array of required receipt fields not visibly readable).",
+    "Use visualRisk='high' for obvious compositing/editing inconsistencies or contradictory values; 'medium' for ambiguous, blurry, cropped, or partially obscured evidence; 'low' only when the visible layout appears internally consistent.",
+    "Set assessment='unclear' and looksLikeReceipt=false if important fields are unreadable, the image is suspicious, or the image is not clearly a payment receipt. 'clear_receipt' means only that it visually resembles a receipt, NOT that money was actually received."
   ].join(" ");
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -622,7 +643,7 @@ async function analyzeTelegramPhoto(fileId) {
   const amountText = parsed.amount == null ? null : String(parsed.amount).replace(/[^0-9.]/g, "");
   const amount = amountText && /^\d+(\.\d{1,2})?$/.test(amountText) ? amountText : null;
   const totalText = parsed.totalAmountSent == null ? null : String(parsed.totalAmountSent).replace(/[^0-9.]/g, "");
-  const totalAmountSent = totalText && /^\d+(\.\d{1,2})?$/.test(totalText) ? totalText : amount;
+  const totalAmountSent = totalText && /^\d+(\.\d{1,2})?$/.test(totalText) ? totalText : null;
   const refNo = parsed.refNo == null ? null : String(parsed.refNo).toUpperCase().replace(/[^A-Z0-9]/g, "");
   const validRef = refNo && /^[A-Z0-9]{6,30}$/.test(refNo) ? refNo : null;
   const recipientPhone = parsed.recipientPhone == null ? null : normalizePhone(parsed.recipientPhone);
@@ -633,7 +654,13 @@ async function analyzeTelegramPhoto(fileId) {
   const readable = parsed.readable === true;
   const looksLikeReceipt = parsed.looksLikeReceipt === true && assessment === "clear_receipt";
   const visibleText = String(parsed.visibleText || "").slice(0, 1800);
-  const concerns = Array.isArray(parsed.concerns) ? parsed.concerns.map(String).filter(Boolean).slice(0, 8) : [];
+  const concerns = Array.isArray(parsed.concerns) ? parsed.concerns.map(String).filter(Boolean).slice(0, 12) : [];
+  const missingFields = Array.isArray(parsed.missingFields)
+    ? parsed.missingFields.map(String).filter(Boolean).slice(0, 12)
+    : [];
+  const visualRisk = ["low", "medium", "high"].includes(parsed.visualRisk)
+    ? parsed.visualRisk
+    : "medium";
 
   return {
     analysisMethod: `Gemini Vision (${GEMINI_VISION_MODEL})`,
@@ -654,6 +681,8 @@ async function analyzeTelegramPhoto(fileId) {
     assessment,
     keywords: [],
     concerns,
+    missingFields,
+    visualRisk,
     ocrText: visibleText,
     visibleText,
   };
@@ -1057,7 +1086,7 @@ module.exports = async (req, res) => {
     }
 
     // Analyze uploaded payment screenshot with Gemini Vision.
-    // Auto-generates license key if recipient name, GCash number, ₱40.00 amount, ref no, and today's timestamp <= 10 mins all match.
+    // Auto-generates license key if recipient name, GCash number, ₱40.00 amount, ref no, and today's timestamp <= 2 mins all match.
     if (currentState?.step === "awaiting_ref_no" && highestResPhoto) {
       let analysis = null;
       let analysisError = null;
@@ -1072,13 +1101,19 @@ module.exports = async (req, res) => {
       const refLabel = analysis?.refNo ||
         (/^[A-Z0-9-]{6,30}$/.test(captionRef) ? captionRef : "SCREENSHOT");
       let duplicateRef = false;
+      let duplicateCheckFailed = false;
       try {
         duplicateRef = await isReferenceAlreadyUsed(refLabel, chatKey);
       } catch (err) {
+        duplicateCheckFailed = true;
         console.error("Reference duplicate check failed:", err);
       }
 
       const autoEval = evaluateAutoApproval(analysis, duplicateRef);
+      if (duplicateCheckFailed) {
+        autoEval.eligible = false;
+        autoEval.reasons.push("Duplicate-reference lookup failed; manual verification required");
+      }
 
       if (autoEval.eligible) {
         const cleanDeviceId = String(currentState.deviceId || "").toUpperCase();
@@ -1095,7 +1130,7 @@ module.exports = async (req, res) => {
             `Amount: ₱${analysis.amount} (Total: ₱${analysis.totalAmountSent})\n` +
             `Reference: ${refLabel}\n` +
             `Receipt Time: ${autoEval.timeInfo ? autoEval.timeInfo.formattedPh : analysis.date}\n` +
-            `Delay: ${autoEval.timeInfo ? `${Math.max(0, Math.floor(autoEval.timeInfo.ageMinutes))} min(s)` : "Within 10 mins"}`;
+            `Delay: ${autoEval.timeInfo ? `${Math.max(0, Math.floor(autoEval.timeInfo.ageMinutes))} min(s)` : "Within 2 mins"}`;
 
           try {
             await sendPhoto(ADMIN_CHAT_ID, highestResPhoto.file_id, autoReport.slice(0, 1000));
@@ -1128,7 +1163,7 @@ module.exports = async (req, res) => {
         `Recipient number match: ${analysis?.recipientMatches ? "MATCH" : "Not confirmed"}\n` +
         `Receipt time: ${autoEval.timeInfo ? autoEval.timeInfo.formattedPh : (analysis?.date || "Not detected")}\n` +
         `${duplicateRef ? "⚠️ This reference appears in a previous activation record.\n" : ""}` +
-        `\nNote: Automatic activation requires an exact match (MA•K JO•N M., 09270613269, ₱40.00) paid today within 10 minutes. Your request has been forwarded to the admin for manual review—please wait for confirmation.`
+        `\nNote: Your payment is unverified. Your request has been forwarded to the admin for manual review—please wait for confirmation.`
       );
 
       if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== "YOUR_ADMIN_CHAT_ID") {
@@ -1144,6 +1179,9 @@ module.exports = async (req, res) => {
           `Recipient name: ${analysis?.recipientName || "Not detected"} (${analysis?.recipientNameMatches ? "MATCH" : "NO MATCH"})\n` +
           `Recipient number: ${analysis?.recipientPhone || "Not detected"} (${analysis?.recipientMatches ? "MATCH" : "NO MATCH"})\n` +
           `AI assessment: ${analysis?.assessment || "manual_review"}\n` +
+          `Visual risk: ${analysis?.visualRisk || "unknown"}\n` +
+          `Visual concerns: ${(analysis?.concerns || []).join("; ") || "None detected"}\n` +
+          `Missing fields: ${(analysis?.missingFields || []).join(", ") || "None reported"}\n` +
           `Duplicate reference: ${duplicateRef ? "YES - CHECK BEFORE APPROVAL" : "Not found in activation log"}\n` +
           `${analysisError ? `AI analysis error: ${analysisError}\n` : ""}` +
           `AI-visible text summary: ${(analysis?.ocrText || "No readable text extracted").slice(0, 700)}\n\n` +
