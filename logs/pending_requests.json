@@ -5,42 +5,5 @@
     "userLabel": "Jeremy Medina | ID: 8857063709",
     "refNo": null,
     "photoFileId": null
-  },
-  "5742725406": {
-    "step": "awaiting_admin_approval",
-    "deviceId": "9RFLS69D",
-    "userLabel": "@Raiden0208 (Lapukers) | ID: 5742725406",
-    "refNo": "7048539395782",
-    "photoFileId": "AgACAgUAAxkBAAIFYWsj4qOg4NEWIVVXTgJPFuBF3Rx4AAJUFWsbdBsZVf-B07EyKsGHAQADAgADeQADPQQ",
-    "paymentAnalysis": {
-      "analysisMethod": "Gemini Vision (gemini-3.5-flash-lite)",
-      "readable": true,
-      "amount": "40.00",
-      "totalAmountSent": "40.00",
-      "amounts": [
-        "40.00"
-      ],
-      "refNo": "7048539395782",
-      "date": "Dec 17, 2026 9:23 PM",
-      "provider": "GCash",
-      "receiptType": "GCash",
-      "paymentStatus": "Sent",
-      "recipientName": "MA.K JO.N M.",
-      "recipientNameMatches": false,
-      "recipientPhone": "09270613269",
-      "recipientMatches": true,
-      "looksLikeReceipt": false,
-      "assessment": "unclear",
-      "keywords": [],
-      "concerns": [
-        "future date (Dec 17, 2026) displayed",
-        "masked name with dots (MA.K JO.N M.)"
-      ],
-      "missingFields": [],
-      "visualRisk": "medium",
-      "ocrText": "Express Send MA.K JO.N M. +63 927 061 3269 Sent via GCash Amount 40.00 Total Amount Sent P40.00 Ref No. 7048539395782 Dec 17, 2026 9:23 PM Merry GCash 6% off Trip.com 279g (gCO2e)",
-      "visibleText": "Express Send MA.K JO.N M. +63 927 061 3269 Sent via GCash Amount 40.00 Total Amount Sent P40.00 Ref No. 7048539395782 Dec 17, 2026 9:23 PM Merry GCash 6% off Trip.com 279g (gCO2e)"
-    },
-    "duplicateRef": false
   }
 }
