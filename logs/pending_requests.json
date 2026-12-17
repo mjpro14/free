@@ -7,39 +7,10 @@
     "photoFileId": null
   },
   "5742725406": {
-    "step": "awaiting_admin_approval",
+    "step": "awaiting_ref_no",
     "deviceId": "7048539395782",
     "userLabel": "@Raiden0208 (Lapukers) | ID: 5742725406",
-    "refNo": "7048539395782",
-    "photoFileId": "AgACAgUAAxkBAAIFYWsj4qOg4NEWIVVXTgJPFuBF3Rx4AAJUFWsbdBsZVf-B07EyKsGHAQADAgADeQADPQQ",
-    "paymentAnalysis": {
-      "analysisMethod": "Gemini Vision (gemini-3.5-flash-lite)",
-      "readable": true,
-      "amount": "40.00",
-      "totalAmountSent": "40.00",
-      "amounts": [
-        "40.00"
-      ],
-      "refNo": "7048539395782",
-      "date": "Dec 17, 2026 9:23 PM",
-      "provider": "GCash",
-      "receiptType": "GCash",
-      "paymentStatus": "Express Send",
-      "recipientName": "MA•K JO•N M.",
-      "recipientNameMatches": true,
-      "recipientPhone": "09270613269",
-      "recipientMatches": true,
-      "looksLikeReceipt": false,
-      "assessment": "unclear",
-      "keywords": [],
-      "concerns": [
-        "future date (Dec 17, 2026) displayed on receipt"
-      ],
-      "missingFields": [],
-      "visualRisk": "high",
-      "ocrText": "Express Send MA•K JO•N M. +63 927 061 3269 Sent via GCash Amount 40.00 Total Amount Sent P40.00 Ref No. 7048539395782 Dec 17, 2026 9:23 PM Merry GCash Trip.com 6% off, no min spend, capped at P500 Use Promo Code: GCASHSTAYS6 Pay Online With GCash 279g (gCO2e) By going digital, you reduce your carbon footprint from transportation, paper, and plastic.",
-      "visibleText": "Express Send MA•K JO•N M. +63 927 061 3269 Sent via GCash Amount 40.00 Total Amount Sent P40.00 Ref No. 7048539395782 Dec 17, 2026 9:23 PM Merry GCash Trip.com 6% off, no min spend, capped at P500 Use Promo Code: GCASHSTAYS6 Pay Online With GCash 279g (gCO2e) By going digital, you reduce your carbon footprint from transportation, paper, and plastic."
-    },
-    "duplicateRef": false
+    "refNo": null,
+    "photoFileId": null
   }
 }
