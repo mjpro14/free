@@ -7,10 +7,10 @@
     "photoFileId": null
   },
   "5742725406": {
-    "step": "awaiting_ref_no",
+    "step": "awaiting_admin_approval",
     "deviceId": "SANNAPOYUNGLICENSEKEY",
     "userLabel": "@Raiden0208 (Lapukers) | ID: 5742725406",
-    "refNo": null,
+    "refNo": "9RFLS69D",
     "photoFileId": null
   }
 }
