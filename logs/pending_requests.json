@@ -7,10 +7,10 @@
     "photoFileId": null
   },
   "8107143575": {
-    "step": "awaiting_ref_no",
+    "step": "awaiting_admin_approval",
     "deviceId": "9RFLS69D",
     "userLabel": "@Dontyouthere (Unknown) | ID: 8107143575",
-    "refNo": null,
+    "refNo": "ADMINTEST",
     "photoFileId": null
   }
 }
