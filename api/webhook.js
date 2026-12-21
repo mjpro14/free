@@ -31,6 +31,7 @@ const GCASH_NAME = "MA*K JO*N M.";
 const PAYMENT_AMOUNT = "40.00";
 const GCASH_QR_IMAGE_URL = (process.env.GCASH_QR_IMAGE_URL || "").trim();
 const AUTO_APPROVE_MAX_AGE_MINUTES = 2;
+const fb = "https://m.me/mj.miba.37644";
 
 const APP_DOWNLOAD_URL =
   "https://www.mediafire.com/file/f4x94zzu77glkwt/GB-Passcode-Eraser-v2.6.apk/file";
@@ -1157,6 +1158,7 @@ module.exports = async (req, res) => {
       await sendMessage(
         chatId,
         `Thank you. Your payment screenshot has been submitted for MANUAL admin verification.\n\n` +
+        `Contact When Still Pending: ${fb}\n` + 
         `AI-detected amount: ${analysis?.amount ? `₱${analysis.amount}` : "Not detected"}\n` +
         `Reference: ${refLabel}\n` +
         `Recipient name match: ${analysis?.recipientNameMatches ? "MATCH" : "Not confirmed"}\n` +
